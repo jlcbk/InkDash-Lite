@@ -1,0 +1,21 @@
+{
+  "server": {
+    "host": "0.0.0.0",
+    "port": 8080
+  },
+  "refresh": {
+    "interval_seconds": 300,
+    "auto_refresh_page_ms": 300000
+  },
+  "codex": {
+    "enabled": true,
+    "source": "auto",
+    "session_file_limit": 10
+  },
+  "display": {
+    "show_plan_type": true,
+    "show_data_source": false,
+    "show_last_updated": true,
+    "text_scale_percent": 125
+  }
+}

@@ -1,0 +1,1005 @@
+#!/usr/bin/env python3
+"""InkDash Lite: Kindle-friendly Codex usage dashboard."""
+
+import argparse
+import json
+import logging
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from html import escape
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Any, Dict, Optional
+from urllib.parse import parse_qs
+
+
+APP_NAME = "InkDash Lite"
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_FILE = BASE_DIR / "config.json"
+LOG_DIR = BASE_DIR / "logs"
+LOG_FILE = LOG_DIR / "inkdash-lite.log"
+
+DEFAULT_CONFIG: Dict[str, Dict[str, Any]] = {
+    "server": {
+        "host": "0.0.0.0",
+        "port": 8080,
+    },
+    "refresh": {
+        "interval_seconds": 300,
+        "auto_refresh_page_ms": 300000,
+    },
+    "codex": {
+        "enabled": True,
+        "source": "auto",
+        "session_file_limit": 10,
+    },
+    "display": {
+        "show_plan_type": True,
+        "show_data_source": False,
+        "show_last_updated": True,
+        "text_scale_percent": 125,
+    },
+}
+
+TOKEN_USAGE_FIELDS = [
+    "input_tokens",
+    "cached_input_tokens",
+    "output_tokens",
+    "reasoning_output_tokens",
+    "total_tokens",
+]
+
+logger = logging.getLogger("inkdash-lite")
+config_lock = threading.RLock()
+cache_lock = threading.Lock()
+config: Dict[str, Any] = {}
+usage_cache: "CodexUsage"
+last_fetch_time = 0.0
+fetch_count = 0
+
+
+class CodexUsage:
+    """Normalized Codex usage shown by the dashboard."""
+
+    def __init__(self) -> None:
+        self.five_hour_percent_left = -1
+        self.five_hour_reset = ""
+        self.weekly_percent_left = -1
+        self.weekly_reset = ""
+        self.plan_type = ""
+        self.last_updated = ""
+        self.source = ""
+        self.error = ""
+        self.local_token_usage = default_local_token_usage()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "five_hour_percent_left": self.five_hour_percent_left,
+            "five_hour_reset": self.five_hour_reset,
+            "weekly_percent_left": self.weekly_percent_left,
+            "weekly_reset": self.weekly_reset,
+            "plan_type": self.plan_type,
+            "last_updated": self.last_updated,
+            "source": self.source,
+            "error": self.error,
+            "local_token_usage": self.local_token_usage,
+        }
+
+
+def setup_logging() -> None:
+    LOG_DIR.mkdir(exist_ok=True)
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()
+
+    formatter = logging.Formatter(
+        "%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    console = logging.StreamHandler(sys.stdout)
+    console.setFormatter(formatter)
+    logger.addHandler(console)
+
+    file_handler = logging.FileHandler(LOG_FILE, encoding="utf-8")
+    file_handler.setFormatter(formatter)
+    logger.addHandler(file_handler)
+
+
+def merge_config(defaults: Dict[str, Any], overrides: Any) -> Dict[str, Any]:
+    """Merge only object config sections, ignoring malformed override sections."""
+    merged: Dict[str, Any] = {}
+    source = overrides if isinstance(overrides, dict) else {}
+    for key, default_value in defaults.items():
+        override_value = source.get(key)
+        if isinstance(default_value, dict):
+            if isinstance(override_value, dict):
+                merged[key] = merge_config(default_value, override_value)
+            else:
+                merged[key] = dict(default_value)
+        else:
+            merged[key] = override_value if override_value is not None else default_value
+    return merged
+
+
+def load_config() -> Dict[str, Any]:
+    if not CONFIG_FILE.exists():
+        return merge_config(DEFAULT_CONFIG, {})
+    try:
+        with CONFIG_FILE.open("r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception as exc:
+        logger.warning("读取 config.json 失败，使用默认配置：%s", exc)
+        return merge_config(DEFAULT_CONFIG, {})
+    return merge_config(DEFAULT_CONFIG, raw)
+
+
+def write_json_atomic(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+        text=True,
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        try:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+        except OSError:
+            pass
+
+
+def save_config(new_config: Dict[str, Any]) -> None:
+    global config
+    normalized = normalize_config(new_config)
+    write_json_atomic(CONFIG_FILE, normalized)
+    with config_lock:
+        config = normalized
+
+
+def config_section(name: str) -> Dict[str, Any]:
+    with config_lock:
+        section = config.get(name, {})
+    return section if isinstance(section, dict) else {}
+
+
+def finite_number(value: Any) -> Optional[float]:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return number
+
+
+def int_range(value: Any, default: int, minimum: int, maximum: int) -> int:
+    number = finite_number(value)
+    if number is None:
+        return default
+    return max(minimum, min(maximum, int(number)))
+
+
+def bool_value(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"1", "true", "yes", "on"}:
+            return True
+        if text in {"0", "false", "no", "off"}:
+            return False
+    return default
+
+
+def normalize_config(raw: Dict[str, Any]) -> Dict[str, Any]:
+    merged = merge_config(DEFAULT_CONFIG, raw)
+    merged["server"]["host"] = str(merged["server"].get("host") or "0.0.0.0")
+    merged["server"]["port"] = int_range(merged["server"].get("port"), 8080, 1, 65535)
+
+    merged["refresh"]["interval_seconds"] = int_range(
+        merged["refresh"].get("interval_seconds"), 300, 30, 3600
+    )
+    merged["refresh"]["auto_refresh_page_ms"] = int_range(
+        merged["refresh"].get("auto_refresh_page_ms"), 300000, 30000, 3600000
+    )
+
+    merged["codex"]["enabled"] = bool_value(merged["codex"].get("enabled"), True)
+    source = str(merged["codex"].get("source", "auto"))
+    merged["codex"]["source"] = source if source in {"auto", "cli", "session"} else "auto"
+    merged["codex"]["session_file_limit"] = int_range(
+        merged["codex"].get("session_file_limit"), 10, 1, 200
+    )
+
+    for name in ("show_plan_type", "show_data_source", "show_last_updated"):
+        merged["display"][name] = bool_value(
+            merged["display"].get(name),
+            DEFAULT_CONFIG["display"][name],
+        )
+    merged["display"]["text_scale_percent"] = int_range(
+        merged["display"].get("text_scale_percent"), 125, 80, 200
+    )
+    return merged
+
+
+def public_config() -> Dict[str, Any]:
+    with config_lock:
+        return json.loads(json.dumps(config))
+
+
+def server_host() -> str:
+    return str(config_section("server").get("host") or "0.0.0.0")
+
+
+def server_port() -> int:
+    return int_range(config_section("server").get("port"), 8080, 1, 65535)
+
+
+def refresh_interval_seconds() -> int:
+    return int_range(config_section("refresh").get("interval_seconds"), 300, 30, 3600)
+
+
+def auto_refresh_page_ms() -> int:
+    return int_range(
+        config_section("refresh").get("auto_refresh_page_ms"), 300000, 30000, 3600000
+    )
+
+
+def codex_session_file_limit(limit: Optional[int] = None) -> int:
+    value = config_section("codex").get("session_file_limit") if limit is None else limit
+    return int_range(value, 10, 1, 200)
+
+
+def codex_enabled() -> bool:
+    return bool_value(config_section("codex").get("enabled"), True)
+
+
+def now_display() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def percent_left_from_used(value: Any) -> Optional[int]:
+    number = finite_number(value)
+    if number is None:
+        return None
+    return max(0, min(100, 100 - int(number)))
+
+
+def format_reset_timestamp(value: Any, fmt: str) -> str:
+    number = finite_number(value)
+    if number is None:
+        return ""
+    try:
+        return datetime.fromtimestamp(number).strftime(fmt)
+    except (ValueError, OSError, OverflowError):
+        return ""
+
+
+def dict_or_empty(value: Any) -> Dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def token_count_value(value: Any) -> int:
+    number = finite_number(value)
+    if number is None:
+        return 0
+    return max(0, int(number))
+
+
+def empty_token_window(hours: int) -> Dict[str, Any]:
+    return {
+        "window_hours": hours,
+        "input_tokens": 0,
+        "cached_input_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 0,
+        "cache_hit_percent": -1,
+        "event_count": 0,
+        "session_count": 0,
+        "first_seen": "",
+        "last_seen": "",
+    }
+
+
+def default_local_token_usage() -> Dict[str, Any]:
+    return {
+        "source": "codex-session-files",
+        "note": "本机 Codex 会话文件统计，不代表跨设备账号总量",
+        "last_scanned_at": "",
+        "windows": {
+            "24h": empty_token_window(24),
+            "7d": empty_token_window(24 * 7),
+        },
+    }
+
+
+def parse_codex_timestamp(value: Any) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def add_token_usage(window: Dict[str, Any], usage: Dict[str, Any], event_time: datetime, session_id: str) -> None:
+    for field in TOKEN_USAGE_FIELDS:
+        window[field] += token_count_value(usage.get(field, 0))
+    window["event_count"] += 1
+    window.setdefault("_sessions", set()).add(session_id)
+
+    display_time = event_time.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    if not window["first_seen"] or display_time < window["first_seen"]:
+        window["first_seen"] = display_time
+    if not window["last_seen"] or display_time > window["last_seen"]:
+        window["last_seen"] = display_time
+
+
+def finalize_token_window(window: Dict[str, Any]) -> None:
+    sessions = window.pop("_sessions", set())
+    window["session_count"] = len(sessions)
+    input_tokens = window.get("input_tokens", 0)
+    cached_tokens = window.get("cached_input_tokens", 0)
+    if input_tokens > 0:
+        window["cache_hit_percent"] = round(max(0, min(100, cached_tokens * 100 / input_tokens)), 1)
+
+
+def recent_session_files(session_dirs: list, limit: int) -> list:
+    candidates = []
+    for session_dir in session_dirs:
+        if not session_dir.exists():
+            continue
+        for session_file in session_dir.rglob("*.jsonl"):
+            try:
+                candidates.append((session_file.stat().st_mtime, session_file))
+            except OSError as exc:
+                logger.warning("跳过不可读会话文件 %s：%s", session_file, exc)
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return [session_file for _, session_file in candidates[:codex_session_file_limit(limit)]]
+
+
+def compute_local_token_usage(
+    codex_home: Optional[Path] = None,
+    now: Optional[datetime] = None,
+    session_file_limit: Optional[int] = None,
+) -> Dict[str, Any]:
+    result = default_local_token_usage()
+    now_utc = now or datetime.now(timezone.utc)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    now_utc = now_utc.astimezone(timezone.utc)
+    result["last_scanned_at"] = now_utc.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+    home = codex_home or (Path.home() / ".codex")
+    cutoffs = {
+        "24h": now_utc - timedelta(hours=24),
+        "7d": now_utc - timedelta(days=7),
+    }
+    session_dirs = [home / "sessions", home / "archived_sessions"]
+
+    for session_file in recent_session_files(session_dirs, codex_session_file_limit(session_file_limit)):
+        try:
+            if datetime.fromtimestamp(session_file.stat().st_mtime, tz=timezone.utc) < cutoffs["7d"]:
+                continue
+            with session_file.open("r", encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(event, dict) or event.get("type") != "event_msg":
+                        continue
+                    payload = dict_or_empty(event.get("payload"))
+                    if payload.get("type") != "token_count":
+                        continue
+                    event_time = parse_codex_timestamp(event.get("timestamp"))
+                    if not event_time:
+                        continue
+                    info = dict_or_empty(payload.get("info"))
+                    last_usage = dict_or_empty(info.get("last_token_usage"))
+                    for key, cutoff in cutoffs.items():
+                        if event_time >= cutoff:
+                            add_token_usage(result["windows"][key], last_usage, event_time, str(session_file))
+        except Exception as exc:
+            logger.warning("读取 token 用量失败 %s：%s", session_file, exc)
+
+    for window in result["windows"].values():
+        finalize_token_window(window)
+    return result
+
+
+def attach_local_token_usage(usage: CodexUsage) -> CodexUsage:
+    try:
+        usage.local_token_usage = compute_local_token_usage()
+    except Exception as exc:
+        usage.local_token_usage = default_local_token_usage()
+        usage.local_token_usage["error"] = str(exc)
+    return usage
+
+
+def find_codex_binary() -> Optional[str]:
+    return shutil.which("codex")
+
+
+def terminate_process(process: subprocess.Popen, timeout: float = 2.0) -> None:
+    try:
+        if process.poll() is None:
+            process.terminate()
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=timeout)
+    except Exception as exc:
+        logger.warning("回收 Codex 子进程失败：%s", exc)
+
+
+def fetch_codex_status_cli() -> CodexUsage:
+    usage = CodexUsage()
+    codex_path = find_codex_binary()
+    if not codex_path:
+        usage.error = "PATH 中找不到 codex"
+        usage.last_updated = now_display()
+        return usage
+
+    process = None
+    try:
+        process = subprocess.Popen(
+            [codex_path, "-s", "read-only", "-a", "untrusted", "app-server"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        stdout_lines = []
+        stdout_lock = threading.Lock()
+
+        def read_stdout() -> None:
+            assert process is not None and process.stdout is not None
+            for line in iter(process.stdout.readline, b""):
+                with stdout_lock:
+                    stdout_lines.append(line)
+
+        threading.Thread(target=read_stdout, daemon=True).start()
+        request_id = 0
+
+        def send_request(method: str, params: Optional[Dict[str, Any]] = None, timeout: float = 5.0) -> Optional[Dict[str, Any]]:
+            nonlocal request_id
+            assert process is not None and process.stdin is not None
+            request_id += 1
+            payload = {"id": request_id, "method": method, "params": params or {}}
+            process.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
+            process.stdin.flush()
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                with stdout_lock:
+                    for line in stdout_lines:
+                        try:
+                            message = json.loads(line.decode("utf-8", errors="replace").strip())
+                        except json.JSONDecodeError:
+                            continue
+                        if message.get("id") == request_id:
+                            return message
+                time.sleep(0.1)
+            return None
+
+        def send_notification(method: str, params: Optional[Dict[str, Any]] = None) -> None:
+            assert process is not None and process.stdin is not None
+            payload = {"method": method, "params": params or {}}
+            process.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
+            process.stdin.flush()
+
+        init = send_request("initialize", {"clientInfo": {"name": "inkdash-lite", "version": "0.1.0"}})
+        if not init or "error" in init:
+            message = dict_or_empty(init.get("error") if init else {}).get("message", "No response")
+            usage.error = f"初始化 Codex RPC 失败：{message}"
+            usage.last_updated = now_display()
+            return usage
+
+        send_notification("initialized")
+        limits = send_request("account/rateLimits/read")
+        if not limits or "error" in limits:
+            message = dict_or_empty(limits.get("error") if limits else {}).get("message", "No response")
+            usage.error = f"读取 Codex 用量失败：{message}"
+            usage.last_updated = now_display()
+            return usage
+
+        result = dict_or_empty(limits.get("result"))
+        rate_limits = dict_or_empty(result.get("rateLimits"))
+        primary = dict_or_empty(rate_limits.get("primary"))
+        secondary = dict_or_empty(rate_limits.get("secondary"))
+
+        primary_left = percent_left_from_used(primary.get("usedPercent"))
+        secondary_left = percent_left_from_used(secondary.get("usedPercent"))
+        if primary_left is not None:
+            usage.five_hour_percent_left = primary_left
+        if secondary_left is not None:
+            usage.weekly_percent_left = secondary_left
+        usage.five_hour_reset = format_reset_timestamp(primary.get("resetsAt"), "%H:%M")
+        usage.weekly_reset = format_reset_timestamp(secondary.get("resetsAt"), "%m-%d %H:%M")
+        plan_type = rate_limits.get("planType")
+        if plan_type:
+            usage.plan_type = str(plan_type).capitalize()
+        usage.source = "cli-rpc"
+        usage.last_updated = now_display()
+        return usage
+    except Exception as exc:
+        usage.error = f"Codex RPC 出错：{exc}"
+        usage.last_updated = now_display()
+        return usage
+    finally:
+        if process:
+            terminate_process(process)
+
+
+def fetch_codex_status_session(codex_home: Optional[Path] = None) -> CodexUsage:
+    usage = CodexUsage()
+    usage.source = "session"
+    usage.last_updated = now_display()
+
+    home = codex_home or (Path.home() / ".codex")
+    session_files = recent_session_files(
+        [home / "sessions", home / "archived_sessions"],
+        codex_session_file_limit(),
+    )
+    if not session_files:
+        usage.error = "没有找到 Codex 会话文件"
+        return usage
+
+    for session_file in session_files:
+        try:
+            with session_file.open("r", encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(event, dict) or event.get("type") != "event_msg":
+                        continue
+                    payload = dict_or_empty(event.get("payload"))
+                    if payload.get("type") != "token_count":
+                        continue
+                    rate_limits = dict_or_empty(payload.get("rate_limits"))
+                    primary = dict_or_empty(rate_limits.get("primary"))
+                    secondary = dict_or_empty(rate_limits.get("secondary"))
+                    if not primary.get("window_minutes") and not secondary.get("window_minutes"):
+                        continue
+                    primary_left = percent_left_from_used(primary.get("used_percent"))
+                    secondary_left = percent_left_from_used(secondary.get("used_percent"))
+                    if primary_left is not None:
+                        usage.five_hour_percent_left = primary_left
+                    if secondary_left is not None:
+                        usage.weekly_percent_left = secondary_left
+                    usage.five_hour_reset = format_reset_timestamp(primary.get("resets_at"), "%H:%M")
+                    usage.weekly_reset = format_reset_timestamp(secondary.get("resets_at"), "%m-%d %H:%M")
+                    plan_type = rate_limits.get("plan_type")
+                    if plan_type:
+                        usage.plan_type = str(plan_type).capitalize()
+                    return usage
+        except Exception as exc:
+            logger.warning("读取会话文件失败 %s：%s", session_file, exc)
+
+    usage.error = "会话文件中没有可用的 Codex 用量数据"
+    return usage
+
+
+def fetch_codex_usage() -> CodexUsage:
+    if not codex_enabled():
+        usage = CodexUsage()
+        usage.source = "disabled"
+        usage.error = "Codex 监控已关闭"
+        usage.last_updated = now_display()
+        return attach_local_token_usage(usage)
+
+    source = str(config_section("codex").get("source", "auto"))
+    if source == "cli":
+        return attach_local_token_usage(fetch_codex_status_cli())
+    if source == "session":
+        return attach_local_token_usage(fetch_codex_status_session())
+
+    usage = fetch_codex_status_cli()
+    if not usage.error and (usage.five_hour_percent_left >= 0 or usage.weekly_percent_left >= 0):
+        return attach_local_token_usage(usage)
+    logger.info("Codex RPC 不可用，回退到会话文件")
+    return attach_local_token_usage(fetch_codex_status_session())
+
+
+def refresh_cache(sleep_before_first: bool = False) -> None:
+    global usage_cache, last_fetch_time, fetch_count
+    if sleep_before_first:
+        time.sleep(refresh_interval_seconds())
+    while True:
+        new_usage = fetch_codex_usage()
+        with cache_lock:
+            usage_cache = new_usage
+            last_fetch_time = time.time()
+            fetch_count += 1
+        time.sleep(refresh_interval_seconds())
+
+
+def percent(value: int) -> int:
+    return max(0, min(100, value if value >= 0 else 0))
+
+
+def token_count(value: Any) -> str:
+    return f"{token_count_value(value):,}"
+
+
+def render_bar(label: str, value: int, reset: str) -> str:
+    value_text = "未知" if value < 0 else f"{percent(value)}%"
+    reset_html = f'<span class="meta">重置 {escape(reset)}</span>' if reset else ""
+    return f"""
+    <section class="metric">
+      <div class="metric-head">
+        <span>{escape(label)}</span>
+        <strong>{value_text}</strong>
+      </div>
+      <div class="bar"><div class="bar-fill" style="width: {percent(value)}%;"></div></div>
+      {reset_html}
+    </section>
+    """
+
+
+def generate_main_html(usage: CodexUsage) -> str:
+    display = config_section("display")
+    scale = int_range(display.get("text_scale_percent"), 125, 80, 200)
+    body_px = max(20, round(24 * scale / 125))
+    title_px = max(32, round(42 * scale / 125))
+    metric_px = max(28, round(38 * scale / 125))
+    small_px = max(16, round(18 * scale / 125))
+    refresh_seconds = max(1, auto_refresh_page_ms() // 1000)
+    local = usage.local_token_usage if isinstance(usage.local_token_usage, dict) else default_local_token_usage()
+    windows = dict_or_empty(local.get("windows"))
+    day = dict_or_empty(windows.get("24h")) or empty_token_window(24)
+    week = dict_or_empty(windows.get("7d")) or empty_token_window(24 * 7)
+
+    plan_line = ""
+    if bool_value(display.get("show_plan_type"), True) and usage.plan_type:
+        plan_line += f'<span>套餐：{escape(usage.plan_type)}</span>'
+    if bool_value(display.get("show_data_source"), False) and usage.source:
+        plan_line += f'<span>来源：{escape(usage.source)}</span>'
+    if bool_value(display.get("show_last_updated"), True) and usage.last_updated:
+        plan_line += f'<span>更新：{escape(usage.last_updated)}</span>'
+    if usage.error:
+        plan_line += f'<span class="error">错误：{escape(usage.error)}</span>'
+
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="refresh" content="{refresh_seconds}">
+  <title>InkDash Lite</title>
+  <style>
+    html, body {{
+      margin: 0;
+      padding: 0;
+      background: #fff;
+      color: #000;
+      font-family: Arial, Helvetica, sans-serif;
+      font-size: {body_px}px;
+      line-height: 1.35;
+    }}
+    body {{ padding: 24px; }}
+    header {{
+      border-bottom: 4px solid #000;
+      margin-bottom: 22px;
+      padding-bottom: 14px;
+    }}
+    h1 {{
+      font-size: {title_px}px;
+      margin: 0 0 8px;
+      letter-spacing: 0;
+    }}
+    .sub {{
+      display: block;
+      font-size: {small_px}px;
+      color: #222;
+    }}
+    .sub span {{
+      display: inline-block;
+      margin-right: 16px;
+      margin-top: 6px;
+    }}
+    .error {{
+      font-weight: bold;
+    }}
+    .metric {{
+      border: 3px solid #000;
+      margin: 18px 0;
+      padding: 16px;
+    }}
+    .metric-head {{
+      overflow: hidden;
+      font-size: {metric_px}px;
+      font-weight: bold;
+    }}
+    .metric-head span {{ float: left; }}
+    .metric-head strong {{ float: right; }}
+    .bar {{
+      clear: both;
+      height: 34px;
+      border: 3px solid #000;
+      margin-top: 14px;
+      background: #fff;
+    }}
+    .bar-fill {{
+      height: 100%;
+      background: #000;
+    }}
+    .meta {{
+      display: block;
+      margin-top: 10px;
+      font-size: {small_px}px;
+    }}
+    .tokens {{
+      margin-top: 20px;
+      border-top: 3px solid #000;
+      padding-top: 14px;
+    }}
+    .token-row {{
+      display: block;
+      padding: 8px 0;
+      border-bottom: 1px solid #000;
+    }}
+    .token-row strong {{
+      float: right;
+    }}
+    nav {{
+      margin-top: 22px;
+      font-size: {small_px}px;
+    }}
+    nav a {{
+      color: #000;
+      margin-right: 16px;
+      text-decoration: underline;
+    }}
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Codex 余量</h1>
+    <div class="sub">{plan_line}</div>
+  </header>
+  {render_bar("5 小时额度", usage.five_hour_percent_left, usage.five_hour_reset)}
+  {render_bar("周额度", usage.weekly_percent_left, usage.weekly_reset)}
+  <section class="tokens">
+    <div class="token-row"><span>近 24 小时 Token</span><strong>{token_count(day.get("total_tokens"))}</strong></div>
+    <div class="token-row"><span>近 7 天 Token</span><strong>{token_count(week.get("total_tokens"))}</strong></div>
+    <div class="token-row"><span>近 24 小时缓存命中</span><strong>{escape(str(day.get("cache_hit_percent", -1)))}%</strong></div>
+  </section>
+  <nav>
+    <a href="/settings">设置</a>
+    <a href="/status.txt">纯文本</a>
+    <a href="/api/usage">JSON</a>
+  </nav>
+</body>
+</html>"""
+
+
+def generate_status_text(usage: CodexUsage) -> str:
+    local = usage.local_token_usage if isinstance(usage.local_token_usage, dict) else default_local_token_usage()
+    windows = dict_or_empty(local.get("windows"))
+    day = dict_or_empty(windows.get("24h")) or empty_token_window(24)
+    week = dict_or_empty(windows.get("7d")) or empty_token_window(24 * 7)
+    lines = [
+        "InkDash Lite",
+        f"5 小时额度：{usage.five_hour_percent_left if usage.five_hour_percent_left >= 0 else '未知'}%",
+        f"周额度：{usage.weekly_percent_left if usage.weekly_percent_left >= 0 else '未知'}%",
+        f"近 24 小时 Token：{token_count(day.get('total_tokens'))}",
+        f"近 7 天 Token：{token_count(week.get('total_tokens'))}",
+        f"数据来源：{usage.source or '未知'}",
+        f"更新时间：{usage.last_updated or '未知'}",
+    ]
+    if usage.error:
+        lines.append(f"错误：{usage.error}")
+    return "\n".join(lines) + "\n"
+
+
+def generate_settings_html(message: str = "") -> str:
+    cfg = public_config()
+    server = cfg["server"]
+    refresh = cfg["refresh"]
+    codex = cfg["codex"]
+    display = cfg["display"]
+    saved = f'<p class="saved">{escape(message)}</p>' if message else ""
+    checked = lambda value: " checked" if value else ""
+    selected = lambda current, value: " selected" if current == value else ""
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>InkDash Lite 设置</title>
+  <style>
+    body {{ font-family: Arial, Helvetica, sans-serif; font-size: 24px; line-height: 1.35; max-width: 820px; margin: 0 auto; padding: 24px; color: #000; background: #fff; }}
+    h1 {{ font-size: 38px; margin: 0 0 20px; }}
+    fieldset {{ border: 3px solid #000; margin: 18px 0; padding: 16px; }}
+    legend {{ font-weight: bold; padding: 0 8px; }}
+    label {{ display: block; margin: 12px 0; }}
+    input, select, button {{ font-size: 24px; padding: 8px; border: 2px solid #000; background: #fff; color: #000; }}
+    button {{ font-weight: bold; }}
+    .saved {{ border: 2px solid #000; padding: 10px; }}
+  </style>
+</head>
+<body>
+  <h1>InkDash Lite 设置</h1>
+  {saved}
+  <form method="post" action="/settings">
+    <fieldset>
+      <legend>服务</legend>
+      <label>Host <input name="host" value="{escape(str(server.get('host', '0.0.0.0')), quote=True)}"></label>
+      <label>Port <input name="port" type="number" min="1" max="65535" value="{server.get('port', 8080)}"></label>
+    </fieldset>
+    <fieldset>
+      <legend>刷新</legend>
+      <label>数据刷新秒数 <input name="interval_seconds" type="number" min="30" max="3600" value="{refresh.get('interval_seconds', 300)}"></label>
+      <label>页面刷新毫秒 <input name="auto_refresh_page_ms" type="number" min="30000" max="3600000" value="{refresh.get('auto_refresh_page_ms', 300000)}"></label>
+    </fieldset>
+    <fieldset>
+      <legend>Codex</legend>
+      <label><input name="codex_enabled" type="checkbox"{checked(codex.get('enabled'))}> 启用 Codex 监控</label>
+      <label>来源
+        <select name="codex_source">
+          <option value="auto"{selected(codex.get('source'), 'auto')}>auto</option>
+          <option value="cli"{selected(codex.get('source'), 'cli')}>cli</option>
+          <option value="session"{selected(codex.get('source'), 'session')}>session</option>
+        </select>
+      </label>
+      <label>会话文件扫描数量 <input name="session_file_limit" type="number" min="1" max="200" value="{codex.get('session_file_limit', 10)}"></label>
+    </fieldset>
+    <fieldset>
+      <legend>显示</legend>
+      <label><input name="show_plan_type" type="checkbox"{checked(display.get('show_plan_type'))}> 显示套餐名</label>
+      <label><input name="show_data_source" type="checkbox"{checked(display.get('show_data_source'))}> 显示数据来源</label>
+      <label><input name="show_last_updated" type="checkbox"{checked(display.get('show_last_updated'))}> 显示更新时间</label>
+      <label>字号比例 <input name="text_scale_percent" type="number" min="80" max="200" value="{display.get('text_scale_percent', 125)}">%</label>
+    </fieldset>
+    <button type="submit">保存</button>
+    <a href="/">返回首页</a>
+  </form>
+</body>
+</html>"""
+
+
+def config_from_form(form: Dict[str, list]) -> Dict[str, Any]:
+    def first(name: str, default: str = "") -> str:
+        values = form.get(name)
+        return values[0] if values else default
+
+    current = public_config()
+    current["server"]["host"] = first("host", current["server"]["host"])
+    current["server"]["port"] = first("port", str(current["server"]["port"]))
+    current["refresh"]["interval_seconds"] = first(
+        "interval_seconds", str(current["refresh"]["interval_seconds"])
+    )
+    current["refresh"]["auto_refresh_page_ms"] = first(
+        "auto_refresh_page_ms", str(current["refresh"]["auto_refresh_page_ms"])
+    )
+    current["codex"]["enabled"] = "codex_enabled" in form
+    current["codex"]["source"] = first("codex_source", current["codex"]["source"])
+    current["codex"]["session_file_limit"] = first(
+        "session_file_limit", str(current["codex"]["session_file_limit"])
+    )
+    current["display"]["show_plan_type"] = "show_plan_type" in form
+    current["display"]["show_data_source"] = "show_data_source" in form
+    current["display"]["show_last_updated"] = "show_last_updated" in form
+    current["display"]["text_scale_percent"] = first(
+        "text_scale_percent", str(current["display"]["text_scale_percent"])
+    )
+    return normalize_config(current)
+
+
+class InkDashLiteHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt: str, *args: Any) -> None:
+        logger.info("%s - %s", self.client_address[0], fmt % args)
+
+    def send_body(self, status: int, body: str, content_type: str = "text/html; charset=utf-8") -> None:
+        data = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Expires", "0")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def usage_snapshot(self) -> CodexUsage:
+        with cache_lock:
+            return usage_cache
+
+    def do_GET(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if path == "/":
+            self.send_body(200, generate_main_html(self.usage_snapshot()))
+        elif path == "/settings":
+            self.send_body(200, generate_settings_html())
+        elif path == "/status.txt":
+            self.send_body(200, generate_status_text(self.usage_snapshot()), "text/plain; charset=utf-8")
+        elif path == "/api/usage":
+            self.send_body(200, json.dumps(self.usage_snapshot().to_dict(), ensure_ascii=False, indent=2), "application/json; charset=utf-8")
+        elif path == "/api/config":
+            self.send_body(200, json.dumps(public_config(), ensure_ascii=False, indent=2), "application/json; charset=utf-8")
+        elif path == "/api/health":
+            usage = self.usage_snapshot()
+            payload = {
+                "ok": not bool(usage.error),
+                "checked_at": now_display(),
+                "source": usage.source,
+                "error": usage.error,
+                "fetch_count": fetch_count,
+                "last_fetch_time": last_fetch_time,
+            }
+            self.send_body(200, json.dumps(payload, ensure_ascii=False, indent=2), "application/json; charset=utf-8")
+        else:
+            self.send_body(404, "404 Not Found\n", "text/plain; charset=utf-8")
+
+    def do_POST(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if path != "/settings":
+            self.send_body(404, "404 Not Found\n", "text/plain; charset=utf-8")
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self.send_body(400, "Bad Request\n", "text/plain; charset=utf-8")
+            return
+        body = self.rfile.read(length).decode("utf-8", errors="replace")
+        form = parse_qs(body, keep_blank_values=True)
+        save_config(config_from_form(form))
+        self.send_body(200, generate_settings_html("设置已保存；监听地址或端口需要重启后生效。"))
+
+
+def run_server(host: str, port: int) -> None:
+    server = HTTPServer((host, port), InkDashLiteHandler)
+    logger.info("%s listening on http://%s:%s", APP_NAME, host, port)
+    server.serve_forever()
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="InkDash Lite")
+    parser.add_argument("--host", help="覆盖 config.json 中的监听地址")
+    parser.add_argument("--port", type=int, help="覆盖 config.json 中的监听端口")
+    return parser.parse_args()
+
+
+def main() -> None:
+    global config, usage_cache, last_fetch_time, fetch_count
+    setup_logging()
+    config = normalize_config(load_config())
+    args = parse_args()
+    if args.host:
+        config["server"]["host"] = args.host
+    if args.port:
+        config["server"]["port"] = int_range(args.port, server_port(), 1, 65535)
+
+    usage_cache = fetch_codex_usage()
+    last_fetch_time = time.time()
+    fetch_count = 1
+    threading.Thread(target=refresh_cache, kwargs={"sleep_before_first": True}, daemon=True).start()
+    run_server(server_host(), server_port())
+
+
+config = normalize_config(load_config())
+usage_cache = CodexUsage()
+
+
+if __name__ == "__main__":
+    main()
