@@ -20,7 +20,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(merged["refresh"]["interval_seconds"], 90)
         self.assertEqual(merged["codex"]["source"], "auto")
         self.assertEqual(merged["codex"]["session_file_limit"], 10)
-        self.assertEqual(merged["display"]["text_scale_percent"], 200)
+        self.assertEqual(merged["display"]["text_scale_percent"], 500)
 
     def test_percent_left_from_used_clamps_values(self):
         self.assertEqual(app.percent_left_from_used(25), 75)
