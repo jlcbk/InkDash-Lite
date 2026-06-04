@@ -231,7 +231,7 @@ def normalize_config(raw: Dict[str, Any]) -> Dict[str, Any]:
             DEFAULT_CONFIG["display"][name],
         )
     merged["display"]["text_scale_percent"] = int_range(
-        merged["display"].get("text_scale_percent"), 125, 80, 200
+        merged["display"].get("text_scale_percent"), 125, 80, 500
     )
     return merged
 
@@ -658,7 +658,7 @@ def render_bar(label: str, value: int, reset: str) -> str:
 
 def generate_main_html(usage: CodexUsage) -> str:
     display = config_section("display")
-    scale = int_range(display.get("text_scale_percent"), 125, 80, 200)
+    scale = int_range(display.get("text_scale_percent"), 125, 80, 500)
     body_px = max(20, round(24 * scale / 125))
     title_px = max(32, round(42 * scale / 125))
     metric_px = max(28, round(38 * scale / 125))
