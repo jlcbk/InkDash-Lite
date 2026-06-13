@@ -14,7 +14,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from html import escape
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs
@@ -25,6 +25,9 @@ BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "config.json"
 LOG_DIR = BASE_DIR / "logs"
 LOG_FILE = LOG_DIR / "inkdash-lite.log"
+
+# POST /settings 表单体积上限（字节）。设置表单远小于此值，超出即拒绝，避免内存被恶意大 body 占用。
+MAX_POST_BYTES = 16 * 1024
 
 DEFAULT_CONFIG: Dict[str, Dict[str, Any]] = {
     "server": {
@@ -869,7 +872,7 @@ def generate_settings_html(message: str = "") -> str:
       <label><input name="show_plan_type" type="checkbox"{checked(display.get('show_plan_type'))}> 显示套餐名</label>
       <label><input name="show_data_source" type="checkbox"{checked(display.get('show_data_source'))}> 显示数据来源</label>
       <label><input name="show_last_updated" type="checkbox"{checked(display.get('show_last_updated'))}> 显示更新时间</label>
-      <label>字号比例 <input name="text_scale_percent" type="number" min="80" max="200" value="{display.get('text_scale_percent', 125)}">%</label>
+      <label>字号比例 <input name="text_scale_percent" type="number" min="80" max="500" value="{display.get('text_scale_percent', 125)}">%</label>
     </fieldset>
     <button type="submit">保存</button>
     <a href="/">返回首页</a>
@@ -961,6 +964,9 @@ class InkDashLiteHandler(BaseHTTPRequestHandler):
         except ValueError:
             self.send_body(400, "Bad Request\n", "text/plain; charset=utf-8")
             return
+        if length <= 0 or length > MAX_POST_BYTES:
+            self.send_body(413, "Request body too large\n", "text/plain; charset=utf-8")
+            return
         body = self.rfile.read(length).decode("utf-8", errors="replace")
         form = parse_qs(body, keep_blank_values=True)
         save_config(config_from_form(form))
@@ -968,7 +974,7 @@ class InkDashLiteHandler(BaseHTTPRequestHandler):
 
 
 def run_server(host: str, port: int) -> None:
-    server = HTTPServer((host, port), InkDashLiteHandler)
+    server = ThreadingHTTPServer((host, port), InkDashLiteHandler)
     logger.info("%s listening on http://%s:%s", APP_NAME, host, port)
     server.serve_forever()
 
