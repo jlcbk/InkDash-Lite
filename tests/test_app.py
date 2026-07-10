@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 import app
 
@@ -91,6 +92,46 @@ class SessionParsingTests(unittest.TestCase):
             self.assertEqual(usage.weekly_percent_left, 65)
             self.assertEqual(usage.plan_type, "Plus")
 
+    def test_session_fallback_uses_latest_rate_limit_event(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            sessions = home / "sessions"
+            sessions.mkdir()
+            now = datetime.now(timezone.utc)
+
+            def event(timestamp, used_percent):
+                return {
+                    "type": "event_msg",
+                    "timestamp": timestamp.isoformat(),
+                    "payload": {
+                        "type": "token_count",
+                        "rate_limits": {
+                            "primary": {
+                                "window_minutes": 300,
+                                "used_percent": used_percent,
+                            },
+                            "secondary": {
+                                "window_minutes": 10080,
+                                "used_percent": used_percent,
+                            },
+                        },
+                    },
+                }
+
+            events = [
+                event(now - timedelta(hours=1), 10),
+                event(now, 40),
+            ]
+            (sessions / "session.jsonl").write_text(
+                "\n".join(json.dumps(item) for item in events) + "\n",
+                encoding="utf-8",
+            )
+
+            usage = app.fetch_codex_status_session(home)
+
+            self.assertEqual(usage.five_hour_percent_left, 60)
+            self.assertEqual(usage.weekly_percent_left, 60)
+
     def test_local_token_usage_windows(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
@@ -120,6 +161,110 @@ class SessionParsingTests(unittest.TestCase):
             self.assertEqual(usage["windows"]["24h"]["total_tokens"], 160)
             self.assertEqual(usage["windows"]["7d"]["total_tokens"], 160)
             self.assertEqual(usage["windows"]["24h"]["cache_hit_percent"], 25.0)
+
+
+class ReliabilityTests(unittest.TestCase):
+    def setUp(self):
+        self.old_usage_cache = app.usage_cache
+        self.old_fetch_count = app.fetch_count
+        self.old_last_fetch_time = app.last_fetch_time
+
+    def tearDown(self):
+        app.usage_cache = self.old_usage_cache
+        app.fetch_count = self.old_fetch_count
+        app.last_fetch_time = self.old_last_fetch_time
+
+    def test_failed_refresh_keeps_last_successful_quota(self):
+        successful = app.CodexUsage()
+        successful.five_hour_percent_left = 55
+        successful.weekly_percent_left = 80
+        successful.last_updated = "2026-07-10 08:00:00"
+        app.usage_cache = successful
+
+        failed = app.CodexUsage()
+        failed.error = "读取 Codex 用量失败：No response"
+        failed.last_updated = "2026-07-10 08:05:00"
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            app, "USAGE_CACHE_FILE", Path(tmp) / "last-good.json"
+        ):
+            published = app.publish_usage(failed)
+
+        self.assertEqual(published.five_hour_percent_left, 55)
+        self.assertEqual(published.weekly_percent_left, 80)
+        self.assertEqual(published.last_updated, "2026-07-10 08:00:00")
+        self.assertTrue(published.stale)
+        self.assertEqual(published.consecutive_failures, 1)
+        self.assertIn("No response", published.error)
+
+    def test_successful_refresh_is_persisted_and_clears_stale_state(self):
+        app.usage_cache = app.CodexUsage()
+        successful = app.CodexUsage()
+        successful.five_hour_percent_left = 50
+        successful.last_updated = "2026-07-10 08:00:00"
+        successful.stale = True
+        successful.consecutive_failures = 3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_file = Path(tmp) / "last-good.json"
+            with mock.patch.object(app, "USAGE_CACHE_FILE", cache_file):
+                published = app.publish_usage(successful)
+                restored = app.load_last_good_usage()
+
+        self.assertFalse(published.stale)
+        self.assertEqual(published.consecutive_failures, 0)
+        self.assertEqual(restored.five_hour_percent_left, 50)
+        self.assertTrue(restored.stale)
+
+    def test_disabling_monitoring_clears_previous_quota(self):
+        successful = app.CodexUsage()
+        successful.five_hour_percent_left = 55
+        app.usage_cache = successful
+
+        disabled = app.CodexUsage()
+        disabled.source = "disabled"
+        disabled.error = "Codex 监控已关闭"
+        published = app.publish_usage(disabled)
+
+        self.assertEqual(published.five_hour_percent_left, -1)
+        self.assertFalse(published.stale)
+
+    def test_rpc_timeout_is_retried_once(self):
+        failed = app.CodexUsage()
+        failed.error = "读取 Codex 用量失败：No response"
+        successful = app.CodexUsage()
+        successful.five_hour_percent_left = 50
+
+        with mock.patch.object(
+            app,
+            "_fetch_codex_status_cli_once",
+            side_effect=[failed, successful],
+        ) as fetch_once, mock.patch.object(app.time, "sleep"), mock.patch.object(
+            app.logger, "warning"
+        ):
+            usage = app.fetch_codex_status_cli()
+
+        self.assertEqual(fetch_once.call_count, 2)
+        self.assertEqual(usage.five_hour_percent_left, 50)
+
+    def test_unexpected_refresh_error_does_not_replace_valid_cache(self):
+        successful = app.CodexUsage()
+        successful.five_hour_percent_left = 55
+        successful.last_updated = "2026-07-10 08:00:00"
+        app.usage_cache = successful
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            app, "USAGE_CACHE_FILE", Path(tmp) / "last-good.json"
+        ), mock.patch.object(
+            app, "fetch_codex_usage", side_effect=RuntimeError("boom")
+        ), mock.patch.object(app.logger, "exception"), mock.patch.object(
+            app.logger, "warning"
+        ):
+            published = app.refresh_cache_once()
+
+        self.assertEqual(published.five_hour_percent_left, 55)
+        self.assertTrue(published.stale)
+        self.assertIn("boom", published.error)
 
 
 if __name__ == "__main__":

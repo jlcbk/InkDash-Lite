@@ -2,8 +2,11 @@
 """InkDash Lite: Kindle-friendly Codex usage dashboard."""
 
 import argparse
+from collections import deque
+from copy import deepcopy
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import math
 import os
 import shutil
@@ -25,6 +28,7 @@ BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "config.json"
 LOG_DIR = BASE_DIR / "logs"
 LOG_FILE = LOG_DIR / "inkdash-lite.log"
+USAGE_CACHE_FILE = LOG_DIR / "last-good-usage.json"
 
 # POST /settings 表单体积上限（字节）。设置表单远小于此值，超出即拒绝，避免内存被恶意大 body 占用。
 MAX_POST_BYTES = 16 * 1024
@@ -59,6 +63,10 @@ TOKEN_USAGE_FIELDS = [
     "total_tokens",
 ]
 
+RPC_REQUEST_TIMEOUT_SECONDS = 10.0
+RPC_MAX_ATTEMPTS = 2
+RPC_RETRY_DELAY_SECONDS = 1.0
+
 logger = logging.getLogger("inkdash-lite")
 config_lock = threading.RLock()
 cache_lock = threading.Lock()
@@ -80,6 +88,9 @@ class CodexUsage:
         self.last_updated = ""
         self.source = ""
         self.error = ""
+        self.stale = False
+        self.last_attempt = ""
+        self.consecutive_failures = 0
         self.local_token_usage = default_local_token_usage()
 
     def to_dict(self) -> Dict[str, Any]:
@@ -92,8 +103,37 @@ class CodexUsage:
             "last_updated": self.last_updated,
             "source": self.source,
             "error": self.error,
+            "stale": self.stale,
+            "last_attempt": self.last_attempt,
+            "consecutive_failures": self.consecutive_failures,
             "local_token_usage": self.local_token_usage,
         }
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> "CodexUsage":
+        usage = cls()
+        if not isinstance(raw, dict):
+            return usage
+        for name in ("five_hour_percent_left", "weekly_percent_left"):
+            setattr(usage, name, int_range(raw.get(name), -1, -1, 100))
+        usage.consecutive_failures = int_range(
+            raw.get("consecutive_failures"), 0, 0, 1_000_000
+        )
+        for name in (
+            "five_hour_reset",
+            "weekly_reset",
+            "plan_type",
+            "last_updated",
+            "source",
+            "error",
+            "last_attempt",
+        ):
+            setattr(usage, name, str(raw.get(name) or ""))
+        usage.stale = bool_value(raw.get("stale"), False)
+        local = raw.get("local_token_usage")
+        if isinstance(local, dict):
+            usage.local_token_usage = local
+        return usage
 
 
 def setup_logging() -> None:
@@ -110,7 +150,12 @@ def setup_logging() -> None:
     console.setFormatter(formatter)
     logger.addHandler(console)
 
-    file_handler = logging.FileHandler(LOG_FILE, encoding="utf-8")
+    file_handler = RotatingFileHandler(
+        LOG_FILE,
+        maxBytes=5 * 1024 * 1024,
+        backupCount=3,
+        encoding="utf-8",
+    )
     file_handler.setFormatter(formatter)
     logger.addHandler(file_handler)
 
@@ -164,6 +209,79 @@ def write_json_atomic(path: Path, data: Dict[str, Any]) -> None:
                 os.unlink(tmp_name)
         except OSError:
             pass
+
+
+def usage_has_quota(usage: CodexUsage) -> bool:
+    return usage.five_hour_percent_left >= 0 or usage.weekly_percent_left >= 0
+
+
+def usage_fetch_succeeded(usage: CodexUsage) -> bool:
+    return not usage.error and usage_has_quota(usage)
+
+
+def save_last_good_usage(usage: CodexUsage) -> None:
+    try:
+        write_json_atomic(USAGE_CACHE_FILE, usage.to_dict())
+    except Exception as exc:
+        logger.warning("保存最后成功用量失败：%s", exc)
+
+
+def load_last_good_usage() -> CodexUsage:
+    try:
+        with USAGE_CACHE_FILE.open("r", encoding="utf-8") as f:
+            usage = CodexUsage.from_dict(json.load(f))
+    except FileNotFoundError:
+        return CodexUsage()
+    except Exception as exc:
+        logger.warning("读取最后成功用量失败：%s", exc)
+        return CodexUsage()
+
+    if not usage_fetch_succeeded(usage):
+        return CodexUsage()
+    usage.stale = True
+    usage.last_attempt = ""
+    usage.consecutive_failures = 0
+    return usage
+
+
+def publish_usage(candidate: CodexUsage) -> CodexUsage:
+    """Publish a fetch result without replacing valid data with a transient failure."""
+    global usage_cache, last_fetch_time, fetch_count
+
+    attempted_at = now_display()
+    candidate.last_attempt = attempted_at
+    persist = False
+    with cache_lock:
+        previous = usage_cache
+        fetch_count += 1
+        last_fetch_time = time.time()
+
+        if candidate.source == "disabled":
+            candidate.stale = False
+            candidate.consecutive_failures = 0
+            usage_cache = candidate
+        elif usage_fetch_succeeded(candidate):
+            candidate.stale = False
+            candidate.consecutive_failures = 0
+            usage_cache = candidate
+            persist = True
+        elif usage_has_quota(previous):
+            retained = deepcopy(previous)
+            retained.error = candidate.error or "数据刷新失败"
+            retained.stale = True
+            retained.last_attempt = attempted_at
+            retained.consecutive_failures = previous.consecutive_failures + 1
+            retained.local_token_usage = candidate.local_token_usage
+            usage_cache = retained
+        else:
+            candidate.stale = True
+            candidate.consecutive_failures = previous.consecutive_failures + 1
+            usage_cache = candidate
+        published = usage_cache
+
+    if persist:
+        save_last_good_usage(candidate)
+    return published
 
 
 def save_config(new_config: Dict[str, Any]) -> None:
@@ -454,7 +572,7 @@ def terminate_process(process: subprocess.Popen, timeout: float = 2.0) -> None:
         logger.warning("回收 Codex 子进程失败：%s", exc)
 
 
-def fetch_codex_status_cli() -> CodexUsage:
+def _fetch_codex_status_cli_once() -> CodexUsage:
     usage = CodexUsage()
     codex_path = find_codex_binary()
     if not codex_path:
@@ -470,7 +588,8 @@ def fetch_codex_status_cli() -> CodexUsage:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        stdout_lines = []
+        stdout_lines = deque(maxlen=200)
+        stderr_lines = deque(maxlen=50)
         stdout_lock = threading.Lock()
 
         def read_stdout() -> None:
@@ -479,18 +598,30 @@ def fetch_codex_status_cli() -> CodexUsage:
                 with stdout_lock:
                     stdout_lines.append(line)
 
-        threading.Thread(target=read_stdout, daemon=True).start()
+        def read_stderr() -> None:
+            assert process is not None and process.stderr is not None
+            for line in iter(process.stderr.readline, b""):
+                stderr_lines.append(line.decode("utf-8", errors="replace").strip())
+
+        stdout_thread = threading.Thread(target=read_stdout, daemon=True)
+        stderr_thread = threading.Thread(target=read_stderr, daemon=True)
+        stdout_thread.start()
+        stderr_thread.start()
         request_id = 0
 
-        def send_request(method: str, params: Optional[Dict[str, Any]] = None, timeout: float = 5.0) -> Optional[Dict[str, Any]]:
+        def send_request(
+            method: str,
+            params: Optional[Dict[str, Any]] = None,
+            timeout: float = RPC_REQUEST_TIMEOUT_SECONDS,
+        ) -> Optional[Dict[str, Any]]:
             nonlocal request_id
             assert process is not None and process.stdin is not None
             request_id += 1
             payload = {"id": request_id, "method": method, "params": params or {}}
             process.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
             process.stdin.flush()
-            deadline = time.time() + timeout
-            while time.time() < deadline:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
                 with stdout_lock:
                     for line in stdout_lines:
                         try:
@@ -521,6 +652,8 @@ def fetch_codex_status_cli() -> CodexUsage:
             message = dict_or_empty(limits.get("error") if limits else {}).get("message", "No response")
             usage.error = f"读取 Codex 用量失败：{message}"
             usage.last_updated = now_display()
+            if stderr_lines:
+                logger.warning("Codex RPC stderr：%s", stderr_lines[-1])
             return usage
 
         result = dict_or_empty(limits.get("result"))
@@ -551,6 +684,25 @@ def fetch_codex_status_cli() -> CodexUsage:
             terminate_process(process)
 
 
+def fetch_codex_status_cli() -> CodexUsage:
+    last_usage = CodexUsage()
+    for attempt in range(1, RPC_MAX_ATTEMPTS + 1):
+        started = time.monotonic()
+        last_usage = _fetch_codex_status_cli_once()
+        duration = time.monotonic() - started
+        if usage_fetch_succeeded(last_usage) or "No response" not in last_usage.error:
+            logger.info("Codex RPC 第 %s 次请求完成，耗时 %.2f 秒", attempt, duration)
+            return last_usage
+        logger.warning(
+            "Codex RPC 第 %s 次请求超时，耗时 %.2f 秒",
+            attempt,
+            duration,
+        )
+        if attempt < RPC_MAX_ATTEMPTS:
+            time.sleep(RPC_RETRY_DELAY_SECONDS)
+    return last_usage
+
+
 def fetch_codex_status_session(codex_home: Optional[Path] = None) -> CodexUsage:
     usage = CodexUsage()
     usage.source = "session"
@@ -565,8 +717,11 @@ def fetch_codex_status_session(codex_home: Optional[Path] = None) -> CodexUsage:
         usage.error = "没有找到 Codex 会话文件"
         return usage
 
+    latest_event_time: Optional[datetime] = None
+    latest_rate_limits: Dict[str, Any] = {}
     for session_file in session_files:
         try:
+            file_time = datetime.fromtimestamp(session_file.stat().st_mtime, tz=timezone.utc)
             with session_file.open("r", encoding="utf-8") as f:
                 for line in f:
                     try:
@@ -583,22 +738,30 @@ def fetch_codex_status_session(codex_home: Optional[Path] = None) -> CodexUsage:
                     secondary = dict_or_empty(rate_limits.get("secondary"))
                     if not primary.get("window_minutes") and not secondary.get("window_minutes"):
                         continue
-                    primary_left = percent_left_from_used(primary.get("used_percent"))
-                    secondary_left = percent_left_from_used(secondary.get("used_percent"))
-                    if primary_left is not None:
-                        usage.five_hour_percent_left = primary_left
-                    if secondary_left is not None:
-                        usage.weekly_percent_left = secondary_left
-                    usage.five_hour_reset = format_reset_timestamp(primary.get("resets_at"), "%H:%M")
-                    usage.weekly_reset = format_reset_timestamp(secondary.get("resets_at"), "%m-%d %H:%M")
-                    plan_type = rate_limits.get("plan_type")
-                    if plan_type:
-                        usage.plan_type = str(plan_type).capitalize()
-                    return usage
+                    event_time = parse_codex_timestamp(event.get("timestamp")) or file_time
+                    if latest_event_time is None or event_time >= latest_event_time:
+                        latest_event_time = event_time
+                        latest_rate_limits = rate_limits
         except Exception as exc:
             logger.warning("读取会话文件失败 %s：%s", session_file, exc)
 
-    usage.error = "会话文件中没有可用的 Codex 用量数据"
+    if not latest_rate_limits:
+        usage.error = "会话文件中没有可用的 Codex 用量数据"
+        return usage
+
+    primary = dict_or_empty(latest_rate_limits.get("primary"))
+    secondary = dict_or_empty(latest_rate_limits.get("secondary"))
+    primary_left = percent_left_from_used(primary.get("used_percent"))
+    secondary_left = percent_left_from_used(secondary.get("used_percent"))
+    if primary_left is not None:
+        usage.five_hour_percent_left = primary_left
+    if secondary_left is not None:
+        usage.weekly_percent_left = secondary_left
+    usage.five_hour_reset = format_reset_timestamp(primary.get("resets_at"), "%H:%M")
+    usage.weekly_reset = format_reset_timestamp(secondary.get("resets_at"), "%m-%d %H:%M")
+    plan_type = latest_rate_limits.get("plan_type")
+    if plan_type:
+        usage.plan_type = str(plan_type).capitalize()
     return usage
 
 
@@ -617,22 +780,39 @@ def fetch_codex_usage() -> CodexUsage:
         return attach_local_token_usage(fetch_codex_status_session())
 
     usage = fetch_codex_status_cli()
-    if not usage.error and (usage.five_hour_percent_left >= 0 or usage.weekly_percent_left >= 0):
+    if usage_fetch_succeeded(usage):
         return attach_local_token_usage(usage)
     logger.info("Codex RPC 不可用，回退到会话文件")
-    return attach_local_token_usage(fetch_codex_status_session())
+    session_usage = fetch_codex_status_session()
+    if usage_fetch_succeeded(session_usage):
+        return attach_local_token_usage(session_usage)
+    usage.error = f"{usage.error}；{session_usage.error}".strip("；")
+    return attach_local_token_usage(usage)
+
+
+def refresh_cache_once() -> CodexUsage:
+    try:
+        candidate = fetch_codex_usage()
+    except Exception as exc:
+        logger.exception("刷新 Codex 用量时遇到未预期错误")
+        candidate = CodexUsage()
+        candidate.error = f"刷新失败：{exc}"
+        candidate.last_updated = now_display()
+    published = publish_usage(candidate)
+    if published.stale:
+        logger.warning(
+            "保留最后成功数据；连续刷新失败 %s 次：%s",
+            published.consecutive_failures,
+            published.error,
+        )
+    return published
 
 
 def refresh_cache(sleep_before_first: bool = False) -> None:
-    global usage_cache, last_fetch_time, fetch_count
     if sleep_before_first:
         time.sleep(refresh_interval_seconds())
     while True:
-        new_usage = fetch_codex_usage()
-        with cache_lock:
-            usage_cache = new_usage
-            last_fetch_time = time.time()
-            fetch_count += 1
+        refresh_cache_once()
         time.sleep(refresh_interval_seconds())
 
 
@@ -679,6 +859,8 @@ def generate_main_html(usage: CodexUsage) -> str:
         plan_line += f'<span>来源：{escape(usage.source)}</span>'
     if bool_value(display.get("show_last_updated"), True) and usage.last_updated:
         plan_line += f'<span>更新：{escape(usage.last_updated)}</span>'
+    if usage.stale:
+        plan_line += '<span class="error">数据暂时无法更新，显示最后成功结果</span>'
     if usage.error:
         plan_line += f'<span class="error">错误：{escape(usage.error)}</span>'
 
@@ -941,15 +1123,29 @@ class InkDashLiteHandler(BaseHTTPRequestHandler):
         elif path == "/api/config":
             self.send_body(200, json.dumps(public_config(), ensure_ascii=False, indent=2), "application/json; charset=utf-8")
         elif path == "/api/health":
-            usage = self.usage_snapshot()
-            payload = {
-                "ok": not bool(usage.error),
-                "checked_at": now_display(),
-                "source": usage.source,
-                "error": usage.error,
-                "fetch_count": fetch_count,
-                "last_fetch_time": last_fetch_time,
-            }
+            with cache_lock:
+                usage = usage_cache
+                if usage.source == "disabled":
+                    status = "disabled"
+                elif usage.stale:
+                    status = "degraded"
+                elif usage_fetch_succeeded(usage):
+                    status = "healthy"
+                else:
+                    status = "unavailable"
+                payload = {
+                    "ok": usage_fetch_succeeded(usage) and not usage.stale,
+                    "status": status,
+                    "checked_at": now_display(),
+                    "last_success_at": usage.last_updated,
+                    "last_attempt_at": usage.last_attempt,
+                    "source": usage.source,
+                    "stale": usage.stale,
+                    "consecutive_failures": usage.consecutive_failures,
+                    "error": usage.error,
+                    "fetch_count": fetch_count,
+                    "last_fetch_time": last_fetch_time,
+                }
             self.send_body(200, json.dumps(payload, ensure_ascii=False, indent=2), "application/json; charset=utf-8")
         else:
             self.send_body(404, "404 Not Found\n", "text/plain; charset=utf-8")
@@ -976,7 +1172,12 @@ class InkDashLiteHandler(BaseHTTPRequestHandler):
 def run_server(host: str, port: int) -> None:
     server = ThreadingHTTPServer((host, port), InkDashLiteHandler)
     logger.info("%s listening on http://%s:%s", APP_NAME, host, port)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        logger.info("收到退出信号，正在关闭 %s", APP_NAME)
+    finally:
+        server.server_close()
 
 
 def parse_args() -> argparse.Namespace:
@@ -996,9 +1197,8 @@ def main() -> None:
     if args.port:
         config["server"]["port"] = int_range(args.port, server_port(), 1, 65535)
 
-    usage_cache = fetch_codex_usage()
-    last_fetch_time = time.time()
-    fetch_count = 1
+    usage_cache = load_last_good_usage()
+    refresh_cache_once()
     threading.Thread(target=refresh_cache, kwargs={"sleep_before_first": True}, daemon=True).start()
     run_server(server_host(), server_port())
 
