@@ -14,6 +14,7 @@ class ConfigTests(unittest.TestCase):
             "server": "bad",
             "refresh": {"interval_seconds": "90"},
             "codex": {"source": "unknown", "session_file_limit": "bad"},
+            "z_ai": {"enabled": "yes", "region": "unknown", "api_key": " token "},
             "display": {"text_scale_percent": "999"},
         })
 
@@ -21,7 +22,62 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(merged["refresh"]["interval_seconds"], 90)
         self.assertEqual(merged["codex"]["source"], "auto")
         self.assertEqual(merged["codex"]["session_file_limit"], 10)
+        self.assertTrue(merged["z_ai"]["enabled"])
+        self.assertEqual(merged["z_ai"]["region"], "bigmodel-cn")
+        self.assertEqual(merged["z_ai"]["api_key"], "token")
         self.assertEqual(merged["display"]["text_scale_percent"], 500)
+
+    def test_public_config_redacts_zai_api_key(self):
+        configured = app.normalize_config({
+            "z_ai": {"enabled": True, "api_key": "secret-token"},
+        })
+        with mock.patch.object(app, "config", configured):
+            public = app.public_config()
+
+        self.assertEqual(public["z_ai"]["api_key"], "")
+        self.assertTrue(public["z_ai"]["api_key_configured"])
+
+    def test_save_config_keeps_zai_key_out_of_tracked_config(self):
+        configured = app.normalize_config({
+            "z_ai": {
+                "enabled": True,
+                "region": "global",
+                "api_key": "secret-token",
+            },
+        })
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            app, "CONFIG_FILE", Path(tmp) / "config.json"
+        ), mock.patch.object(
+            app, "LOCAL_CONFIG_FILE", Path(tmp) / "config.local.json"
+        ), mock.patch.object(app, "config", app.normalize_config({})):
+            app.save_config(configured)
+            tracked = json.loads(app.CONFIG_FILE.read_text(encoding="utf-8"))
+            local = json.loads(app.LOCAL_CONFIG_FILE.read_text(encoding="utf-8"))
+
+        self.assertNotIn("api_key", tracked["z_ai"])
+        self.assertEqual(local["z_ai"]["api_key"], "secret-token")
+
+    def test_load_config_reads_zai_key_from_local_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_file = Path(tmp) / "config.json"
+            local_file = Path(tmp) / "config.local.json"
+            config_file.write_text(
+                json.dumps({"z_ai": {"enabled": True, "region": "global"}}),
+                encoding="utf-8",
+            )
+            local_file.write_text(
+                json.dumps({"z_ai": {"api_key": "local-secret"}}),
+                encoding="utf-8",
+            )
+            with mock.patch.object(
+                app, "CONFIG_FILE", config_file
+            ), mock.patch.object(
+                app, "LOCAL_CONFIG_FILE", local_file
+            ):
+                loaded = app.load_config()
+
+        self.assertTrue(loaded["z_ai"]["enabled"])
+        self.assertEqual(loaded["z_ai"]["api_key"], "local-secret")
 
     def test_percent_left_from_used_clamps_values(self):
         self.assertEqual(app.percent_left_from_used(25), 75)
@@ -41,7 +97,7 @@ class RenderingTests(unittest.TestCase):
         html = app.generate_main_html(usage)
 
         self.assertIn("Codex 余量", html)
-        self.assertIn("5 小时额度", html)
+        self.assertNotIn("5 小时额度", html)
         self.assertIn("周额度", html)
         self.assertIn("近 24 小时 Token", html)
         self.assertNotIn("当前任务", html)
@@ -54,8 +110,52 @@ class RenderingTests(unittest.TestCase):
         text = app.generate_status_text(usage)
 
         self.assertIn("InkDash Lite", text)
-        self.assertIn("5 小时额度：40%", text)
+        self.assertNotIn("5 小时额度", text)
         self.assertIn("周额度：70%", text)
+
+    def test_dashboard_shows_optional_zai_limits(self):
+        usage = app.CodexUsage()
+        usage.weekly_percent_left = 70
+        usage.zai_usage.source = "zai-api-bigmodel-cn"
+        usage.zai_usage.plan_type = "Pro"
+        usage.zai_usage.last_updated = "2026-07-25 10:00:00"
+        usage.zai_usage.limits = [
+            {
+                "type": "TOKENS_LIMIT",
+                "label": "5 小时额度",
+                "percent_left": 75,
+                "used_percent": 25.0,
+                "window_minutes": 300,
+                "reset": "12:30",
+            },
+            {
+                "type": "TOKENS_LIMIT",
+                "label": "周 Token",
+                "percent_left": 91,
+                "used_percent": 9.0,
+                "window_minutes": 10080,
+                "reset": "07-31 12:30",
+            },
+            {
+                "type": "TIME_LIMIT",
+                "label": "MCP 月额度",
+                "percent_left": 78,
+                "used_percent": 22.0,
+                "window_minutes": 1,
+                "reset": "",
+            },
+        ]
+
+        html = app.generate_main_html(usage)
+        text = app.generate_status_text(usage)
+
+        self.assertIn("z.ai 余量", html)
+        self.assertIn("5 小时额度", html)
+        self.assertNotIn("周 Token", html)
+        self.assertNotIn("MCP 月额度", html)
+        self.assertIn("z.ai 5 小时额度：75%", text)
+        self.assertNotIn("z.ai 周 Token", text)
+        self.assertNotIn("z.ai MCP", text)
 
 
 class SessionParsingTests(unittest.TestCase):
@@ -132,6 +232,23 @@ class SessionParsingTests(unittest.TestCase):
             self.assertEqual(usage.five_hour_percent_left, 60)
             self.assertEqual(usage.weekly_percent_left, 60)
 
+    def test_weekly_only_primary_window_is_classified_as_weekly(self):
+        usage = app.CodexUsage()
+
+        app.apply_codex_rate_windows(
+            usage,
+            {
+                "windowDurationMins": 10080,
+                "usedPercent": 50,
+                "resetsAt": 1893456000,
+            },
+            {},
+        )
+
+        self.assertEqual(usage.five_hour_percent_left, -1)
+        self.assertEqual(usage.weekly_percent_left, 50)
+        self.assertTrue(usage.weekly_reset)
+
     def test_local_token_usage_windows(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
@@ -161,6 +278,136 @@ class SessionParsingTests(unittest.TestCase):
             self.assertEqual(usage["windows"]["24h"]["total_tokens"], 160)
             self.assertEqual(usage["windows"]["7d"]["total_tokens"], 160)
             self.assertEqual(usage["windows"]["24h"]["cache_hit_percent"], 25.0)
+
+
+class ZaiUsageTests(unittest.TestCase):
+    def test_parses_five_hour_weekly_and_mcp_limits(self):
+        payload = {
+            "code": 200,
+            "success": True,
+            "data": {
+                "limits": [
+                    {
+                        "type": "TOKENS_LIMIT",
+                        "unit": 3,
+                        "number": 5,
+                        "percentage": 25,
+                        "nextResetTime": 1775020168897,
+                    },
+                    {
+                        "type": "TOKENS_LIMIT",
+                        "unit": 6,
+                        "number": 1,
+                        "percentage": 9,
+                        "nextResetTime": 1775588029998,
+                    },
+                    {
+                        "type": "TIME_LIMIT",
+                        "unit": 5,
+                        "number": 1,
+                        "usage": 1000,
+                        "currentValue": 224,
+                        "remaining": 776,
+                        "percentage": 22,
+                    },
+                ],
+                "planName": "Pro",
+            },
+        }
+
+        usage = app.parse_zai_usage_response(payload, "bigmodel-cn")
+
+        self.assertEqual(usage.plan_type, "Pro")
+        self.assertEqual(
+            [item["label"] for item in usage.limits],
+            ["5 小时额度", "周 Token", "MCP 月额度"],
+        )
+        self.assertEqual(
+            [item["percent_left"] for item in usage.limits],
+            [75, 91, 78],
+        )
+        self.assertEqual(
+            app.zai_five_hour_limit(usage)["percent_left"],
+            75,
+        )
+
+    def test_rejects_response_without_five_hour_limit(self):
+        payload = {
+            "code": 200,
+            "success": True,
+            "data": {
+                "limits": [{
+                    "type": "TIME_LIMIT",
+                    "unit": 5,
+                    "number": 1,
+                    "percentage": 10,
+                }],
+            },
+        }
+
+        with self.assertRaisesRegex(ValueError, "没有 5 小时额度"):
+            app.parse_zai_usage_response(payload, "bigmodel-cn")
+
+    def test_computes_usage_from_remaining_without_inventing_zero(self):
+        raw = {
+            "usage": 100,
+            "currentValue": 10,
+            "remaining": 80,
+            "percentage": 1,
+        }
+        self.assertEqual(app.zai_used_percent(raw), 20)
+        self.assertIsNone(app.zai_used_percent({}))
+
+    def test_fetch_uses_bearer_token_and_selected_region(self):
+        payload = {
+            "code": 200,
+            "success": True,
+            "data": {
+                "limits": [{
+                    "type": "TOKENS_LIMIT",
+                    "unit": 3,
+                    "number": 5,
+                    "percentage": 10,
+                }],
+            },
+        }
+        captured = {}
+
+        class FakeResponse:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def read(self):
+                return json.dumps(payload).encode()
+
+        def opener(request, timeout):
+            captured["request"] = request
+            captured["timeout"] = timeout
+            return FakeResponse()
+
+        configured = app.normalize_config({
+            "z_ai": {
+                "enabled": True,
+                "region": "bigmodel-cn",
+                "api_key": "zai-secret",
+            },
+        })
+        with mock.patch.object(app, "config", configured):
+            usage = app.fetch_zai_usage(opener=opener)
+
+        request = captured["request"]
+        self.assertEqual(
+            request.full_url,
+            "https://open.bigmodel.cn/api/monitor/usage/quota/limit",
+        )
+        self.assertEqual(request.get_header("Authorization"), "Bearer zai-secret")
+        self.assertEqual(captured["timeout"], app.ZAI_REQUEST_TIMEOUT_SECONDS)
+        self.assertTrue(app.zai_fetch_succeeded(usage))
 
 
 class ReliabilityTests(unittest.TestCase):
@@ -265,6 +512,35 @@ class ReliabilityTests(unittest.TestCase):
         self.assertEqual(published.five_hour_percent_left, 55)
         self.assertTrue(published.stale)
         self.assertIn("boom", published.error)
+
+    def test_failed_zai_refresh_keeps_last_successful_zai_quota(self):
+        previous = app.CodexUsage()
+        previous.weekly_percent_left = 80
+        previous.zai_usage.source = "zai-api-bigmodel-cn"
+        previous.zai_usage.limits = [{
+            "type": "TOKENS_LIMIT",
+            "label": "5 小时额度",
+            "percent_left": 90,
+            "used_percent": 10.0,
+            "window_minutes": 300,
+            "reset": "",
+        }]
+        app.usage_cache = previous
+
+        candidate = app.CodexUsage()
+        candidate.weekly_percent_left = 75
+        candidate.zai_usage.source = "zai-api-bigmodel-cn"
+        candidate.zai_usage.error = "timeout"
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            app, "USAGE_CACHE_FILE", Path(tmp) / "last-good.json"
+        ):
+            published = app.publish_usage(candidate)
+
+        self.assertEqual(published.weekly_percent_left, 75)
+        self.assertEqual(published.zai_usage.limits[0]["percent_left"], 90)
+        self.assertTrue(published.zai_usage.stale)
+        self.assertIn("timeout", published.zai_usage.error)
 
 
 if __name__ == "__main__":

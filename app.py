@@ -20,12 +20,15 @@ from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs
+from urllib.request import Request, urlopen
 
 
 APP_NAME = "InkDash Lite"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "config.json"
+LOCAL_CONFIG_FILE = BASE_DIR / "config.local.json"
 LOG_DIR = BASE_DIR / "logs"
 LOG_FILE = LOG_DIR / "inkdash-lite.log"
 USAGE_CACHE_FILE = LOG_DIR / "last-good-usage.json"
@@ -47,6 +50,11 @@ DEFAULT_CONFIG: Dict[str, Dict[str, Any]] = {
         "source": "auto",
         "session_file_limit": 10,
     },
+    "z_ai": {
+        "enabled": False,
+        "region": "bigmodel-cn",
+        "api_key": "",
+    },
     "display": {
         "show_plan_type": True,
         "show_data_source": False,
@@ -66,6 +74,11 @@ TOKEN_USAGE_FIELDS = [
 RPC_REQUEST_TIMEOUT_SECONDS = 10.0
 RPC_MAX_ATTEMPTS = 2
 RPC_RETRY_DELAY_SECONDS = 1.0
+ZAI_REQUEST_TIMEOUT_SECONDS = 10.0
+ZAI_QUOTA_URLS = {
+    "global": "https://api.z.ai/api/monitor/usage/quota/limit",
+    "bigmodel-cn": "https://open.bigmodel.cn/api/monitor/usage/quota/limit",
+}
 
 logger = logging.getLogger("inkdash-lite")
 config_lock = threading.RLock()
@@ -74,6 +87,66 @@ config: Dict[str, Any] = {}
 usage_cache: "CodexUsage"
 last_fetch_time = 0.0
 fetch_count = 0
+
+
+class ZaiUsage:
+    """Normalized optional z.ai quota data."""
+
+    def __init__(self) -> None:
+        self.plan_type = ""
+        self.limits = []
+        self.last_updated = ""
+        self.source = "disabled"
+        self.error = ""
+        self.stale = False
+        self.last_attempt = ""
+        self.consecutive_failures = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "plan_type": self.plan_type,
+            "limits": self.limits,
+            "last_updated": self.last_updated,
+            "source": self.source,
+            "error": self.error,
+            "stale": self.stale,
+            "last_attempt": self.last_attempt,
+            "consecutive_failures": self.consecutive_failures,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> "ZaiUsage":
+        usage = cls()
+        if not isinstance(raw, dict):
+            return usage
+        usage.plan_type = str(raw.get("plan_type") or "")
+        usage.last_updated = str(raw.get("last_updated") or "")
+        usage.source = str(raw.get("source") or "disabled")
+        usage.error = str(raw.get("error") or "")
+        usage.stale = bool_value(raw.get("stale"), False)
+        usage.last_attempt = str(raw.get("last_attempt") or "")
+        usage.consecutive_failures = int_range(
+            raw.get("consecutive_failures"), 0, 0, 1_000_000
+        )
+        limits = raw.get("limits")
+        if isinstance(limits, list):
+            usage.limits = [
+                {
+                    "type": str(item.get("type") or ""),
+                    "label": str(item.get("label") or ""),
+                    "percent_left": int_range(
+                        item.get("percent_left"), -1, -1, 100
+                    ),
+                    "used_percent": finite_number(item.get("used_percent")),
+                    "window_minutes": int_range(
+                        item.get("window_minutes"), 0, 0, 10_000_000
+                    ),
+                    "reset": str(item.get("reset") or ""),
+                }
+                for item in limits
+                if isinstance(item, dict)
+            ]
+        return usage
 
 
 class CodexUsage:
@@ -92,6 +165,7 @@ class CodexUsage:
         self.last_attempt = ""
         self.consecutive_failures = 0
         self.local_token_usage = default_local_token_usage()
+        self.zai_usage = ZaiUsage()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -107,6 +181,7 @@ class CodexUsage:
             "last_attempt": self.last_attempt,
             "consecutive_failures": self.consecutive_failures,
             "local_token_usage": self.local_token_usage,
+            "z_ai": self.zai_usage.to_dict(),
         }
 
     @classmethod
@@ -133,6 +208,7 @@ class CodexUsage:
         local = raw.get("local_token_usage")
         if isinstance(local, dict):
             usage.local_token_usage = local
+        usage.zai_usage = ZaiUsage.from_dict(raw.get("z_ai"))
         return usage
 
 
@@ -177,14 +253,28 @@ def merge_config(defaults: Dict[str, Any], overrides: Any) -> Dict[str, Any]:
 
 
 def load_config() -> Dict[str, Any]:
-    if not CONFIG_FILE.exists():
-        return merge_config(DEFAULT_CONFIG, {})
-    try:
-        with CONFIG_FILE.open("r", encoding="utf-8") as f:
-            raw = json.load(f)
-    except Exception as exc:
-        logger.warning("读取 config.json 失败，使用默认配置：%s", exc)
-        return merge_config(DEFAULT_CONFIG, {})
+    raw: Dict[str, Any] = {}
+    if CONFIG_FILE.exists():
+        try:
+            with CONFIG_FILE.open("r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            raw = loaded if isinstance(loaded, dict) else {}
+        except Exception as exc:
+            logger.warning("读取 config.json 失败，使用默认配置：%s", exc)
+
+    if LOCAL_CONFIG_FILE.exists():
+        try:
+            with LOCAL_CONFIG_FILE.open("r", encoding="utf-8") as f:
+                local = json.load(f)
+            local_zai = dict_or_empty(
+                local.get("z_ai") if isinstance(local, dict) else None
+            )
+            api_key = str(local_zai.get("api_key") or "").strip()
+            raw_zai = raw.setdefault("z_ai", {})
+            if isinstance(raw_zai, dict):
+                raw_zai["api_key"] = api_key
+        except Exception as exc:
+            logger.warning("读取 config.local.json 失败，忽略本地密钥：%s", exc)
     return merge_config(DEFAULT_CONFIG, raw)
 
 
@@ -219,6 +309,30 @@ def usage_fetch_succeeded(usage: CodexUsage) -> bool:
     return not usage.error and usage_has_quota(usage)
 
 
+def zai_five_hour_limit(usage: ZaiUsage) -> Optional[Dict[str, Any]]:
+    for item in usage.limits:
+        if (
+            isinstance(item, dict)
+            and item.get("type") == "TOKENS_LIMIT"
+            and int_range(item.get("window_minutes"), 0, 0, 10_000_000) == 5 * 60
+            and int_range(item.get("percent_left"), -1, -1, 100) >= 0
+        ):
+            return item
+    return None
+
+
+def zai_has_quota(usage: ZaiUsage) -> bool:
+    return zai_five_hour_limit(usage) is not None
+
+
+def zai_fetch_succeeded(usage: ZaiUsage) -> bool:
+    return not usage.error and zai_has_quota(usage)
+
+
+def usage_has_any_quota(usage: CodexUsage) -> bool:
+    return usage_has_quota(usage) or zai_has_quota(usage.zai_usage)
+
+
 def save_last_good_usage(usage: CodexUsage) -> None:
     try:
         write_json_atomic(USAGE_CACHE_FILE, usage.to_dict())
@@ -236,12 +350,42 @@ def load_last_good_usage() -> CodexUsage:
         logger.warning("读取最后成功用量失败：%s", exc)
         return CodexUsage()
 
-    if not usage_fetch_succeeded(usage):
+    if not usage_has_any_quota(usage):
         return CodexUsage()
-    usage.stale = True
+    usage.stale = usage_has_quota(usage)
     usage.last_attempt = ""
     usage.consecutive_failures = 0
+    usage.zai_usage.stale = zai_has_quota(usage.zai_usage)
+    usage.zai_usage.last_attempt = ""
+    usage.zai_usage.consecutive_failures = 0
     return usage
+
+
+def merge_zai_usage(
+    previous: ZaiUsage,
+    candidate: ZaiUsage,
+    attempted_at: str,
+) -> ZaiUsage:
+    """Keep the last valid z.ai snapshot across transient provider failures."""
+    candidate.last_attempt = attempted_at
+    if candidate.source == "disabled":
+        candidate.stale = False
+        candidate.consecutive_failures = 0
+        return candidate
+    if zai_fetch_succeeded(candidate):
+        candidate.stale = False
+        candidate.consecutive_failures = 0
+        return candidate
+    if zai_has_quota(previous):
+        retained = deepcopy(previous)
+        retained.error = candidate.error or "z.ai 数据刷新失败"
+        retained.stale = True
+        retained.last_attempt = attempted_at
+        retained.consecutive_failures = previous.consecutive_failures + 1
+        return retained
+    candidate.stale = True
+    candidate.consecutive_failures = previous.consecutive_failures + 1
+    return candidate
 
 
 def publish_usage(candidate: CodexUsage) -> CodexUsage:
@@ -255,6 +399,11 @@ def publish_usage(candidate: CodexUsage) -> CodexUsage:
         previous = usage_cache
         fetch_count += 1
         last_fetch_time = time.time()
+        candidate.zai_usage = merge_zai_usage(
+            previous.zai_usage,
+            candidate.zai_usage,
+            attempted_at,
+        )
 
         if candidate.source == "disabled":
             candidate.stale = False
@@ -272,22 +421,29 @@ def publish_usage(candidate: CodexUsage) -> CodexUsage:
             retained.last_attempt = attempted_at
             retained.consecutive_failures = previous.consecutive_failures + 1
             retained.local_token_usage = candidate.local_token_usage
+            retained.zai_usage = candidate.zai_usage
             usage_cache = retained
         else:
             candidate.stale = True
             candidate.consecutive_failures = previous.consecutive_failures + 1
             usage_cache = candidate
         published = usage_cache
+        persist = persist or zai_fetch_succeeded(candidate.zai_usage)
 
     if persist:
-        save_last_good_usage(candidate)
+        save_last_good_usage(published)
     return published
 
 
 def save_config(new_config: Dict[str, Any]) -> None:
     global config
     normalized = normalize_config(new_config)
-    write_json_atomic(CONFIG_FILE, normalized)
+    tracked_config = deepcopy(normalized)
+    tracked_config["z_ai"].pop("api_key", None)
+    write_json_atomic(CONFIG_FILE, tracked_config)
+    api_key = normalized["z_ai"]["api_key"]
+    if api_key or LOCAL_CONFIG_FILE.exists():
+        write_json_atomic(LOCAL_CONFIG_FILE, {"z_ai": {"api_key": api_key}})
     with config_lock:
         config = normalized
 
@@ -346,6 +502,13 @@ def normalize_config(raw: Dict[str, Any]) -> Dict[str, Any]:
         merged["codex"].get("session_file_limit"), 10, 1, 200
     )
 
+    merged["z_ai"]["enabled"] = bool_value(merged["z_ai"].get("enabled"), False)
+    region = str(merged["z_ai"].get("region", "bigmodel-cn"))
+    merged["z_ai"]["region"] = (
+        region if region in ZAI_QUOTA_URLS else "bigmodel-cn"
+    )
+    merged["z_ai"]["api_key"] = str(merged["z_ai"].get("api_key") or "").strip()
+
     for name in ("show_plan_type", "show_data_source", "show_last_updated"):
         merged["display"][name] = bool_value(
             merged["display"].get(name),
@@ -357,9 +520,21 @@ def normalize_config(raw: Dict[str, Any]) -> Dict[str, Any]:
     return merged
 
 
-def public_config() -> Dict[str, Any]:
+def private_config() -> Dict[str, Any]:
     with config_lock:
         return json.loads(json.dumps(config))
+
+
+def public_config() -> Dict[str, Any]:
+    snapshot = private_config()
+    z_ai = snapshot.get("z_ai")
+    if isinstance(z_ai, dict):
+        z_ai["api_key_configured"] = bool(
+            str(z_ai.get("api_key") or "").strip()
+            or str(os.environ.get("Z_AI_API_KEY") or "").strip()
+        )
+        z_ai["api_key"] = ""
+    return snapshot
 
 
 def server_host() -> str:
@@ -389,6 +564,20 @@ def codex_enabled() -> bool:
     return bool_value(config_section("codex").get("enabled"), True)
 
 
+def zai_enabled() -> bool:
+    return bool_value(config_section("z_ai").get("enabled"), False)
+
+
+def zai_region() -> str:
+    region = str(config_section("z_ai").get("region") or "bigmodel-cn")
+    return region if region in ZAI_QUOTA_URLS else "bigmodel-cn"
+
+
+def zai_api_key() -> str:
+    configured = str(config_section("z_ai").get("api_key") or "").strip()
+    return configured or str(os.environ.get("Z_AI_API_KEY") or "").strip()
+
+
 def now_display() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -408,6 +597,41 @@ def format_reset_timestamp(value: Any, fmt: str) -> str:
         return datetime.fromtimestamp(number).strftime(fmt)
     except (ValueError, OSError, OverflowError):
         return ""
+
+
+def first_present(mapping: Dict[str, Any], *names: str) -> Any:
+    for name in names:
+        if mapping.get(name) is not None:
+            return mapping.get(name)
+    return None
+
+
+def apply_codex_rate_windows(
+    usage: CodexUsage,
+    primary: Dict[str, Any],
+    secondary: Dict[str, Any],
+) -> None:
+    """Classify Codex windows by duration, not by their primary/secondary slot."""
+    for index, window in enumerate((primary, secondary)):
+        if not window:
+            continue
+        used = first_present(window, "usedPercent", "used_percent")
+        percent_left = percent_left_from_used(used)
+        if percent_left is None:
+            continue
+        minutes_number = finite_number(
+            first_present(window, "windowDurationMins", "window_minutes")
+        )
+        minutes = int(minutes_number) if minutes_number is not None else 0
+        reset = first_present(window, "resetsAt", "resets_at")
+
+        if minutes >= 7 * 24 * 60 or (minutes == 0 and index == 1):
+            usage.weekly_percent_left = percent_left
+            usage.weekly_reset = format_reset_timestamp(reset, "%m-%d %H:%M")
+        else:
+            # Retained for cache/API compatibility; the dashboard no longer renders it.
+            usage.five_hour_percent_left = percent_left
+            usage.five_hour_reset = format_reset_timestamp(reset, "%H:%M")
 
 
 def dict_or_empty(value: Any) -> Dict[str, Any]:
@@ -661,14 +885,7 @@ def _fetch_codex_status_cli_once() -> CodexUsage:
         primary = dict_or_empty(rate_limits.get("primary"))
         secondary = dict_or_empty(rate_limits.get("secondary"))
 
-        primary_left = percent_left_from_used(primary.get("usedPercent"))
-        secondary_left = percent_left_from_used(secondary.get("usedPercent"))
-        if primary_left is not None:
-            usage.five_hour_percent_left = primary_left
-        if secondary_left is not None:
-            usage.weekly_percent_left = secondary_left
-        usage.five_hour_reset = format_reset_timestamp(primary.get("resetsAt"), "%H:%M")
-        usage.weekly_reset = format_reset_timestamp(secondary.get("resetsAt"), "%m-%d %H:%M")
+        apply_codex_rate_windows(usage, primary, secondary)
         plan_type = rate_limits.get("planType")
         if plan_type:
             usage.plan_type = str(plan_type).capitalize()
@@ -751,17 +968,176 @@ def fetch_codex_status_session(codex_home: Optional[Path] = None) -> CodexUsage:
 
     primary = dict_or_empty(latest_rate_limits.get("primary"))
     secondary = dict_or_empty(latest_rate_limits.get("secondary"))
-    primary_left = percent_left_from_used(primary.get("used_percent"))
-    secondary_left = percent_left_from_used(secondary.get("used_percent"))
-    if primary_left is not None:
-        usage.five_hour_percent_left = primary_left
-    if secondary_left is not None:
-        usage.weekly_percent_left = secondary_left
-    usage.five_hour_reset = format_reset_timestamp(primary.get("resets_at"), "%H:%M")
-    usage.weekly_reset = format_reset_timestamp(secondary.get("resets_at"), "%m-%d %H:%M")
+    apply_codex_rate_windows(usage, primary, secondary)
     plan_type = latest_rate_limits.get("plan_type")
     if plan_type:
         usage.plan_type = str(plan_type).capitalize()
+    return usage
+
+
+def zai_window_minutes(unit: Any, number: Any) -> int:
+    unit_value = int_range(unit, 0, 0, 100)
+    count = int_range(number, 0, 0, 100_000)
+    multipliers = {
+        1: 24 * 60,       # days
+        3: 60,            # hours
+        5: 1,             # minutes
+        6: 7 * 24 * 60,   # weeks
+    }
+    return count * multipliers.get(unit_value, 0)
+
+
+def zai_used_percent(raw: Dict[str, Any]) -> Optional[float]:
+    quota = finite_number(raw.get("usage"))
+    current = finite_number(raw.get("currentValue"))
+    remaining = finite_number(raw.get("remaining"))
+    used: Optional[float] = None
+    if quota is not None and quota > 0:
+        if remaining is not None:
+            used = quota - remaining
+            if current is not None:
+                used = max(used, current)
+        elif current is not None:
+            used = current
+        if used is not None:
+            return max(0.0, min(100.0, used * 100.0 / quota))
+    percentage = finite_number(raw.get("percentage"))
+    if percentage is None:
+        return None
+    return max(0.0, min(100.0, percentage))
+
+
+def format_reset_milliseconds(value: Any, window_minutes: int) -> str:
+    number = finite_number(value)
+    if number is None:
+        return ""
+    try:
+        fmt = "%H:%M" if 0 < window_minutes < 24 * 60 else "%m-%d %H:%M"
+        return datetime.fromtimestamp(number / 1000).strftime(fmt)
+    except (ValueError, OSError, OverflowError):
+        return ""
+
+
+def zai_limit_label(limit_type: str, window_minutes: int) -> str:
+    if limit_type == "TIME_LIMIT":
+        return "MCP 月额度"
+    if window_minutes == 5 * 60:
+        return "5 小时额度"
+    if window_minutes == 7 * 24 * 60:
+        return "周 Token"
+    if window_minutes and window_minutes % (7 * 24 * 60) == 0:
+        return f"{window_minutes // (7 * 24 * 60)} 周 Token"
+    if window_minutes and window_minutes % (24 * 60) == 0:
+        return f"{window_minutes // (24 * 60)} 天 Token"
+    if window_minutes and window_minutes % 60 == 0:
+        return f"{window_minutes // 60} 小时 Token"
+    return "Token 额度"
+
+
+def parse_zai_usage_response(payload: Any, region: str) -> ZaiUsage:
+    if not isinstance(payload, dict):
+        raise ValueError("z.ai 返回的不是 JSON 对象")
+    code = finite_number(payload.get("code"))
+    if payload.get("success") is not True or code != 200:
+        message = str(payload.get("msg") or "").strip()
+        raise ValueError(message or f"z.ai API 返回 code {payload.get('code')}")
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise ValueError("z.ai 响应缺少 data")
+
+    normalized_limits = []
+    raw_limits = data.get("limits")
+    if isinstance(raw_limits, list):
+        for raw in raw_limits:
+            if not isinstance(raw, dict):
+                continue
+            limit_type = str(raw.get("type") or "")
+            if limit_type not in {"TOKENS_LIMIT", "TIME_LIMIT"}:
+                continue
+            used_percent = zai_used_percent(raw)
+            if used_percent is None:
+                continue
+            window_minutes = zai_window_minutes(raw.get("unit"), raw.get("number"))
+            normalized_limits.append({
+                "type": limit_type,
+                "label": zai_limit_label(limit_type, window_minutes),
+                "percent_left": percent_left_from_used(used_percent),
+                "used_percent": round(used_percent, 1),
+                "window_minutes": window_minutes,
+                "reset": format_reset_milliseconds(
+                    raw.get("nextResetTime"),
+                    window_minutes,
+                ),
+            })
+
+    normalized_limits.sort(
+        key=lambda item: (
+            0 if item["type"] == "TOKENS_LIMIT" else 1,
+            item["window_minutes"] or 10_000_000,
+        )
+    )
+    if not normalized_limits:
+        raise ValueError("z.ai 响应中没有可用额度")
+
+    usage = ZaiUsage()
+    usage.limits = normalized_limits
+    if zai_five_hour_limit(usage) is None:
+        raise ValueError("z.ai 响应中没有 5 小时额度")
+    for key in ("planName", "plan", "plan_type", "packageName", "level"):
+        plan = str(data.get(key) or "").strip()
+        if plan:
+            usage.plan_type = plan
+            break
+    usage.last_updated = now_display()
+    usage.source = f"zai-api-{region}"
+    return usage
+
+
+def fetch_zai_usage(opener: Any = None) -> ZaiUsage:
+    usage = ZaiUsage()
+    if not zai_enabled():
+        return usage
+
+    region = zai_region()
+    usage.source = f"zai-api-{region}"
+    token = zai_api_key()
+    if not token:
+        usage.error = "未配置 z.ai API Key（可使用 Z_AI_API_KEY）"
+        usage.last_updated = now_display()
+        return usage
+
+    request = Request(
+        ZAI_QUOTA_URLS[region],
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+        },
+        method="GET",
+    )
+    open_request = opener or urlopen
+    try:
+        with open_request(request, timeout=ZAI_REQUEST_TIMEOUT_SECONDS) as response:
+            status = getattr(response, "status", None)
+            if status is None:
+                status = response.getcode()
+            body = response.read()
+        if status != 200:
+            raise ValueError(f"HTTP {status}")
+        payload = json.loads(body.decode("utf-8"))
+        return parse_zai_usage_response(payload, region)
+    except HTTPError as exc:
+        try:
+            detail = exc.read().decode("utf-8", errors="replace").strip()[:200]
+        except Exception:
+            detail = ""
+        usage.error = f"读取 z.ai 用量失败：HTTP {exc.code}"
+        if detail:
+            usage.error += f"：{detail}"
+    except (URLError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+        usage.error = f"读取 z.ai 用量失败：{exc}"
+    except Exception as exc:
+        usage.error = f"z.ai 请求出错：{exc}"
+    usage.last_updated = now_display()
     return usage
 
 
@@ -798,12 +1174,26 @@ def refresh_cache_once() -> CodexUsage:
         candidate = CodexUsage()
         candidate.error = f"刷新失败：{exc}"
         candidate.last_updated = now_display()
+    try:
+        candidate.zai_usage = fetch_zai_usage()
+    except Exception as exc:
+        logger.exception("刷新 z.ai 用量时遇到未预期错误")
+        candidate.zai_usage = ZaiUsage()
+        candidate.zai_usage.source = f"zai-api-{zai_region()}"
+        candidate.zai_usage.error = f"刷新失败：{exc}"
+        candidate.zai_usage.last_updated = now_display()
     published = publish_usage(candidate)
     if published.stale:
         logger.warning(
             "保留最后成功数据；连续刷新失败 %s 次：%s",
             published.consecutive_failures,
             published.error,
+        )
+    if published.zai_usage.stale:
+        logger.warning(
+            "保留最后成功的 z.ai 数据；连续刷新失败 %s 次：%s",
+            published.zai_usage.consecutive_failures,
+            published.zai_usage.error,
         )
     return published
 
@@ -836,6 +1226,36 @@ def render_bar(label: str, value: int, reset: str) -> str:
       <div class="bar"><div class="bar-fill" style="width: {percent(value)}%;"></div></div>
       {reset_html}
     </section>
+    """
+
+
+def render_zai_section(usage: ZaiUsage) -> str:
+    if usage.source == "disabled":
+        return ""
+    meta = ""
+    if usage.plan_type:
+        meta += f"<span>套餐：{escape(usage.plan_type)}</span>"
+    if usage.last_updated:
+        meta += f"<span>更新：{escape(usage.last_updated)}</span>"
+    if usage.stale:
+        meta += '<span class="error">数据暂时无法更新，显示最后成功结果</span>'
+    if usage.error:
+        meta += f'<span class="error">错误：{escape(usage.error)}</span>'
+    five_hour = zai_five_hour_limit(usage)
+    if five_hour:
+        bars = render_bar(
+            "5 小时额度",
+            int_range(five_hour.get("percent_left"), -1, -1, 100),
+            str(five_hour.get("reset") or ""),
+        )
+    else:
+        bars = '<p class="error">暂时没有可显示的 z.ai 5 小时额度。</p>'
+    return f"""
+  <div class="provider">
+    <h2>z.ai 余量</h2>
+    <div class="sub">{meta}</div>
+    {bars}
+  </div>
     """
 
 
@@ -879,36 +1299,45 @@ def generate_main_html(usage: CodexUsage) -> str:
       color: #000;
       font-family: Arial, Helvetica, sans-serif;
       font-size: {body_px}px;
-      line-height: 1.35;
+      line-height: 1.25;
     }}
-    body {{ padding: 24px; }}
+    body {{ padding: 12px; }}
     header {{
-      border-bottom: 4px solid #000;
-      margin-bottom: 22px;
-      padding-bottom: 14px;
+      border-bottom: 3px solid #000;
+      margin-bottom: 6px;
+      padding-bottom: 4px;
     }}
     h1 {{
       font-size: {title_px}px;
-      margin: 0 0 8px;
+      margin: 0 0 3px;
       letter-spacing: 0;
+      line-height: 1.1;
+    }}
+    h2 {{
+      font-size: {title_px}px;
+      margin: 0 0 2px;
+      border-bottom: 3px solid #000;
+      padding-bottom: 4px;
+      line-height: 1.1;
     }}
     .sub {{
       display: block;
       font-size: {small_px}px;
       color: #222;
+      line-height: 1.2;
     }}
     .sub span {{
       display: inline-block;
-      margin-right: 16px;
-      margin-top: 6px;
+      margin-right: 12px;
+      margin-top: 2px;
     }}
     .error {{
       font-weight: bold;
     }}
     .metric {{
       border: 3px solid #000;
-      margin: 18px 0;
-      padding: 16px;
+      margin: 6px 0;
+      padding: 6px 10px;
     }}
     .metric-head {{
       overflow: hidden;
@@ -919,9 +1348,9 @@ def generate_main_html(usage: CodexUsage) -> str:
     .metric-head strong {{ float: right; }}
     .bar {{
       clear: both;
-      height: 34px;
+      height: 18px;
       border: 3px solid #000;
-      margin-top: 14px;
+      margin-top: 6px;
       background: #fff;
     }}
     .bar-fill {{
@@ -930,24 +1359,27 @@ def generate_main_html(usage: CodexUsage) -> str:
     }}
     .meta {{
       display: block;
-      margin-top: 10px;
+      margin-top: 2px;
       font-size: {small_px}px;
     }}
     .tokens {{
-      margin-top: 20px;
+      margin-top: 8px;
       border-top: 3px solid #000;
-      padding-top: 14px;
+      padding-top: 4px;
+    }}
+    .provider {{
+      margin-top: 10px;
     }}
     .token-row {{
       display: block;
-      padding: 8px 0;
+      padding: 2px 0;
       border-bottom: 1px solid #000;
     }}
     .token-row strong {{
       float: right;
     }}
     nav {{
-      margin-top: 22px;
+      margin-top: 6px;
       font-size: {small_px}px;
     }}
     nav a {{
@@ -962,8 +1394,8 @@ def generate_main_html(usage: CodexUsage) -> str:
     <h1>Codex 余量</h1>
     <div class="sub">{plan_line}</div>
   </header>
-  {render_bar("5 小时额度", usage.five_hour_percent_left, usage.five_hour_reset)}
   {render_bar("周额度", usage.weekly_percent_left, usage.weekly_reset)}
+  {render_zai_section(usage.zai_usage)}
   <section class="tokens">
     <div class="token-row"><span>近 24 小时 Token</span><strong>{token_count(day.get("total_tokens"))}</strong></div>
     <div class="token-row"><span>近 7 天 Token</span><strong>{token_count(week.get("total_tokens"))}</strong></div>
@@ -985,7 +1417,6 @@ def generate_status_text(usage: CodexUsage) -> str:
     week = dict_or_empty(windows.get("7d")) or empty_token_window(24 * 7)
     lines = [
         "InkDash Lite",
-        f"5 小时额度：{usage.five_hour_percent_left if usage.five_hour_percent_left >= 0 else '未知'}%",
         f"周额度：{usage.weekly_percent_left if usage.weekly_percent_left >= 0 else '未知'}%",
         f"近 24 小时 Token：{token_count(day.get('total_tokens'))}",
         f"近 7 天 Token：{token_count(week.get('total_tokens'))}",
@@ -994,18 +1425,36 @@ def generate_status_text(usage: CodexUsage) -> str:
     ]
     if usage.error:
         lines.append(f"错误：{usage.error}")
+    if usage.zai_usage.source != "disabled":
+        lines.append("")
+        lines.append(f"z.ai 套餐：{usage.zai_usage.plan_type or '未知'}")
+        five_hour = zai_five_hour_limit(usage.zai_usage)
+        if five_hour:
+            value = int_range(five_hour.get("percent_left"), -1, -1, 100)
+            lines.append(
+                f"z.ai 5 小时额度：{value if value >= 0 else '未知'}%"
+            )
+        if usage.zai_usage.error:
+            lines.append(f"z.ai 错误：{usage.zai_usage.error}")
     return "\n".join(lines) + "\n"
 
 
 def generate_settings_html(message: str = "") -> str:
-    cfg = public_config()
+    cfg = private_config()
     server = cfg["server"]
     refresh = cfg["refresh"]
     codex = cfg["codex"]
+    z_ai = cfg["z_ai"]
     display = cfg["display"]
     saved = f'<p class="saved">{escape(message)}</p>' if message else ""
     checked = lambda value: " checked" if value else ""
     selected = lambda current, value: " selected" if current == value else ""
+    if z_ai.get("api_key"):
+        zai_key_placeholder = "已保存到 config.local.json，留空保留"
+    elif os.environ.get("Z_AI_API_KEY"):
+        zai_key_placeholder = "已通过 Z_AI_API_KEY 配置"
+    else:
+        zai_key_placeholder = "也可使用 Z_AI_API_KEY"
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -1050,6 +1499,18 @@ def generate_settings_html(message: str = "") -> str:
       <label>会话文件扫描数量 <input name="session_file_limit" type="number" min="1" max="200" value="{codex.get('session_file_limit', 10)}"></label>
     </fieldset>
     <fieldset>
+      <legend>z.ai（可选）</legend>
+      <label><input name="z_ai_enabled" type="checkbox"{checked(z_ai.get('enabled'))}> 启用 z.ai 监控</label>
+      <label>API 区域
+        <select name="z_ai_region">
+          <option value="bigmodel-cn"{selected(z_ai.get('region'), 'bigmodel-cn')}>BigModel CN</option>
+          <option value="global"{selected(z_ai.get('region'), 'global')}>Global (api.z.ai)</option>
+        </select>
+      </label>
+      <label>API Key <input name="z_ai_api_key" type="password" value="" placeholder="{escape(zai_key_placeholder, quote=True)}"></label>
+      <label><input name="z_ai_clear_api_key" type="checkbox"> 清除 config.local.json 中保存的 z.ai API Key</label>
+    </fieldset>
+    <fieldset>
       <legend>显示</legend>
       <label><input name="show_plan_type" type="checkbox"{checked(display.get('show_plan_type'))}> 显示套餐名</label>
       <label><input name="show_data_source" type="checkbox"{checked(display.get('show_data_source'))}> 显示数据来源</label>
@@ -1068,7 +1529,7 @@ def config_from_form(form: Dict[str, list]) -> Dict[str, Any]:
         values = form.get(name)
         return values[0] if values else default
 
-    current = public_config()
+    current = private_config()
     current["server"]["host"] = first("host", current["server"]["host"])
     current["server"]["port"] = first("port", str(current["server"]["port"]))
     current["refresh"]["interval_seconds"] = first(
@@ -1082,6 +1543,15 @@ def config_from_form(form: Dict[str, list]) -> Dict[str, Any]:
     current["codex"]["session_file_limit"] = first(
         "session_file_limit", str(current["codex"]["session_file_limit"])
     )
+    current["z_ai"]["enabled"] = "z_ai_enabled" in form
+    current["z_ai"]["region"] = first(
+        "z_ai_region", current["z_ai"]["region"]
+    )
+    submitted_zai_key = first("z_ai_api_key").strip()
+    if submitted_zai_key:
+        current["z_ai"]["api_key"] = submitted_zai_key
+    if "z_ai_clear_api_key" in form:
+        current["z_ai"]["api_key"] = ""
     current["display"]["show_plan_type"] = "show_plan_type" in form
     current["display"]["show_data_source"] = "show_data_source" in form
     current["display"]["show_last_updated"] = "show_last_updated" in form
@@ -1133,6 +1603,15 @@ class InkDashLiteHandler(BaseHTTPRequestHandler):
                     status = "healthy"
                 else:
                     status = "unavailable"
+                zai = usage.zai_usage
+                if zai.source == "disabled":
+                    zai_status = "disabled"
+                elif zai.stale:
+                    zai_status = "degraded"
+                elif zai_fetch_succeeded(zai):
+                    zai_status = "healthy"
+                else:
+                    zai_status = "unavailable"
                 payload = {
                     "ok": usage_fetch_succeeded(usage) and not usage.stale,
                     "status": status,
@@ -1145,6 +1624,16 @@ class InkDashLiteHandler(BaseHTTPRequestHandler):
                     "error": usage.error,
                     "fetch_count": fetch_count,
                     "last_fetch_time": last_fetch_time,
+                    "z_ai": {
+                        "ok": zai_fetch_succeeded(zai) and not zai.stale,
+                        "status": zai_status,
+                        "last_success_at": zai.last_updated,
+                        "last_attempt_at": zai.last_attempt,
+                        "source": zai.source,
+                        "stale": zai.stale,
+                        "consecutive_failures": zai.consecutive_failures,
+                        "error": zai.error,
+                    },
                 }
             self.send_body(200, json.dumps(payload, ensure_ascii=False, indent=2), "application/json; charset=utf-8")
         else:
