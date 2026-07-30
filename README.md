@@ -5,7 +5,7 @@ InkDash Lite 是一个面向 Kindle 等电子墨水屏浏览器的 Codex 用量�
 ## 保留功能
 
 - Kindle 友好的黑白大字号页面。
-- Codex 周额度余量显示（兼容周限位于 primary 或 secondary 的返回结构）。
+- Codex 周额度余量显示，以及可在设置中开启的 5 小时额度显示（兼容周限位于 primary 或 secondary 的返回结构）。
 - 可选的 BigModel CN Coding Plan 5 小时额度显示。
 - 本机近 24 小时和近 7 天 Token 消耗统计。
 - Codex CLI RPC 优先读取，失败后回退本机会话文件。
@@ -65,6 +65,7 @@ http://<你的局域网 IP>:8080
     "region": "bigmodel-cn"
   },
   "display": {
+    "show_codex_five_hour_quota": false,
     "show_plan_type": true,
     "show_data_source": false,
     "show_last_updated": true,
@@ -72,6 +73,8 @@ http://<你的局域网 IP>:8080
   }
 }
 ```
+
+如需显示 Codex 5 小时额度，可在 `/settings` 的“显示”区域勾选“显示 Codex 5 小时额度”，或将 `show_codex_five_hour_quota` 设为 `true`。该选项默认关闭，以保持现有页面布局。
 
 z.ai 推荐通过环境变量提供 API Key，避免把密钥写入仓库：
 
