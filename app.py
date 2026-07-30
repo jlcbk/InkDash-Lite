@@ -56,6 +56,7 @@ DEFAULT_CONFIG: Dict[str, Dict[str, Any]] = {
         "api_key": "",
     },
     "display": {
+        "show_codex_five_hour_quota": False,
         "show_plan_type": True,
         "show_data_source": False,
         "show_last_updated": True,
@@ -509,7 +510,12 @@ def normalize_config(raw: Dict[str, Any]) -> Dict[str, Any]:
     )
     merged["z_ai"]["api_key"] = str(merged["z_ai"].get("api_key") or "").strip()
 
-    for name in ("show_plan_type", "show_data_source", "show_last_updated"):
+    for name in (
+        "show_codex_five_hour_quota",
+        "show_plan_type",
+        "show_data_source",
+        "show_last_updated",
+    ):
         merged["display"][name] = bool_value(
             merged["display"].get(name),
             DEFAULT_CONFIG["display"][name],
@@ -629,7 +635,7 @@ def apply_codex_rate_windows(
             usage.weekly_percent_left = percent_left
             usage.weekly_reset = format_reset_timestamp(reset, "%m-%d %H:%M")
         else:
-            # Retained for cache/API compatibility; the dashboard no longer renders it.
+            # Retained for cache/API compatibility and optional dashboard display.
             usage.five_hour_percent_left = percent_left
             usage.five_hour_reset = format_reset_timestamp(reset, "%H:%M")
 
@@ -1284,6 +1290,14 @@ def generate_main_html(usage: CodexUsage) -> str:
     if usage.error:
         plan_line += f'<span class="error">错误：{escape(usage.error)}</span>'
 
+    five_hour_bar = ""
+    if bool_value(display.get("show_codex_five_hour_quota"), False):
+        five_hour_bar = render_bar(
+            "5 小时额度",
+            usage.five_hour_percent_left,
+            usage.five_hour_reset,
+        )
+
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -1394,6 +1408,7 @@ def generate_main_html(usage: CodexUsage) -> str:
     <h1>Codex 余量</h1>
     <div class="sub">{plan_line}</div>
   </header>
+  {five_hour_bar}
   {render_bar("周额度", usage.weekly_percent_left, usage.weekly_reset)}
   {render_zai_section(usage.zai_usage)}
   <section class="tokens">
@@ -1411,6 +1426,7 @@ def generate_main_html(usage: CodexUsage) -> str:
 
 
 def generate_status_text(usage: CodexUsage) -> str:
+    display = config_section("display")
     local = usage.local_token_usage if isinstance(usage.local_token_usage, dict) else default_local_token_usage()
     windows = dict_or_empty(local.get("windows"))
     day = dict_or_empty(windows.get("24h")) or empty_token_window(24)
@@ -1423,6 +1439,11 @@ def generate_status_text(usage: CodexUsage) -> str:
         f"数据来源：{usage.source or '未知'}",
         f"更新时间：{usage.last_updated or '未知'}",
     ]
+    if bool_value(display.get("show_codex_five_hour_quota"), False):
+        lines.insert(
+            1,
+            f"5 小时额度：{usage.five_hour_percent_left if usage.five_hour_percent_left >= 0 else '未知'}%",
+        )
     if usage.error:
         lines.append(f"错误：{usage.error}")
     if usage.zai_usage.source != "disabled":
@@ -1512,6 +1533,7 @@ def generate_settings_html(message: str = "") -> str:
     </fieldset>
     <fieldset>
       <legend>显示</legend>
+      <label><input name="show_codex_five_hour_quota" type="checkbox"{checked(display.get('show_codex_five_hour_quota'))}> 显示 Codex 5 小时额度</label>
       <label><input name="show_plan_type" type="checkbox"{checked(display.get('show_plan_type'))}> 显示套餐名</label>
       <label><input name="show_data_source" type="checkbox"{checked(display.get('show_data_source'))}> 显示数据来源</label>
       <label><input name="show_last_updated" type="checkbox"{checked(display.get('show_last_updated'))}> 显示更新时间</label>
@@ -1552,6 +1574,9 @@ def config_from_form(form: Dict[str, list]) -> Dict[str, Any]:
         current["z_ai"]["api_key"] = submitted_zai_key
     if "z_ai_clear_api_key" in form:
         current["z_ai"]["api_key"] = ""
+    current["display"]["show_codex_five_hour_quota"] = (
+        "show_codex_five_hour_quota" in form
+    )
     current["display"]["show_plan_type"] = "show_plan_type" in form
     current["display"]["show_data_source"] = "show_data_source" in form
     current["display"]["show_last_updated"] = "show_last_updated" in form

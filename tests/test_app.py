@@ -25,7 +25,15 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(merged["z_ai"]["enabled"])
         self.assertEqual(merged["z_ai"]["region"], "bigmodel-cn")
         self.assertEqual(merged["z_ai"]["api_key"], "token")
+        self.assertFalse(merged["display"]["show_codex_five_hour_quota"])
         self.assertEqual(merged["display"]["text_scale_percent"], 500)
+
+    def test_normalizes_codex_five_hour_display_setting(self):
+        merged = app.normalize_config({
+            "display": {"show_codex_five_hour_quota": "yes"},
+        })
+
+        self.assertTrue(merged["display"]["show_codex_five_hour_quota"])
 
     def test_public_config_redacts_zai_api_key(self):
         configured = app.normalize_config({
@@ -112,6 +120,38 @@ class RenderingTests(unittest.TestCase):
         self.assertIn("InkDash Lite", text)
         self.assertNotIn("5 小时额度", text)
         self.assertIn("周额度：70%", text)
+
+    def test_codex_five_hour_quota_can_be_enabled(self):
+        usage = app.CodexUsage()
+        usage.five_hour_percent_left = 60
+        usage.five_hour_reset = "12:30"
+        usage.weekly_percent_left = 80
+        configured = app.normalize_config({
+            "display": {"show_codex_five_hour_quota": True},
+        })
+
+        with mock.patch.object(app, "config", configured):
+            html = app.generate_main_html(usage)
+            text = app.generate_status_text(usage)
+            settings_html = app.generate_settings_html()
+
+        self.assertIn("5 小时额度", html)
+        self.assertIn("重置 12:30", html)
+        self.assertIn("5 小时额度：60%", text)
+        self.assertIn(
+            'name="show_codex_five_hour_quota" type="checkbox" checked',
+            settings_html,
+        )
+
+    def test_settings_form_updates_codex_five_hour_display_setting(self):
+        with mock.patch.object(app, "config", app.normalize_config({})):
+            enabled = app.config_from_form({
+                "show_codex_five_hour_quota": ["on"],
+            })
+            disabled = app.config_from_form({})
+
+        self.assertTrue(enabled["display"]["show_codex_five_hour_quota"])
+        self.assertFalse(disabled["display"]["show_codex_five_hour_quota"])
 
     def test_dashboard_shows_optional_zai_limits(self):
         usage = app.CodexUsage()

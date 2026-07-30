@@ -13,6 +13,7 @@
     "session_file_limit": 10
   },
   "display": {
+    "show_codex_five_hour_quota": false,
     "show_plan_type": true,
     "show_data_source": false,
     "show_last_updated": true,
